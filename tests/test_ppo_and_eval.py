@@ -1,0 +1,140 @@
+"""Fast smoke tests for PPO training (oracle/shared), checkpoint resume/transfer, and Duplicate Mahjong eval."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import mahjax
+import numpy as np
+
+from moji.checkpoint import load_actor_inference_fn, load_params_for_resume, save_checkpoint
+from moji.config import build_config
+from moji.evaluate import evaluate_duplicate, export_html_replay, load_agent
+from moji.network import build_models
+from moji.train import train
+
+FAST_OVERRIDES = {
+    "channels": 16,
+    "blocks": 1,
+    "num_envs": 4,
+    "num_steps": 8,
+    "minibatch_size": 16,
+    "eval_interval": 0,
+    "log_interval": 1,
+}
+
+
+def test_smoke_train_oracle_pool_eval_and_html(tmp_path: Path):
+    ckpt_dir = tmp_path / "oracle_ckpts"
+    cfg = build_config(
+        preset="smoke",
+        overrides={
+            **FAST_OVERRIDES,
+            "critic_mode": "oracle",
+            "num_updates": 2,
+            "save_interval": 2,
+            "pool_fraction": 0.5,
+            "pool_snapshot_interval": 1,
+            "checkpoint_dir": str(ckpt_dir),
+        },
+    )
+    train(cfg)
+
+    full_ckpt = ckpt_dir / "ckpt_000002.msgpack"
+    actor_ckpt = ckpt_dir / "actor_latest.msgpack"
+    assert full_ckpt.exists()
+    assert actor_ckpt.exists()
+
+    env = mahjax.make("red_4p", round_mode="single", order_points=[0, 0, 0, 0])
+    focal_fn, focal_obs, _ = load_agent(str(actor_ckpt), "red_4p")
+    opp_fn, opp_obs, _ = load_agent("random", "red_4p")
+    res = evaluate_duplicate(
+        env,
+        focal_fn,
+        focal_obs,
+        opp_fn,
+        opp_obs,
+        num_seeds=1,
+        batch_seeds=1,
+        seed=123,
+        max_steps=256,
+    )
+    assert res.total_games == 4
+    assert np.isfinite(res.points_mean)
+    assert np.isfinite(res.place_mean)
+    assert abs(sum(res.place_rates) - 1.0) < 1e-6
+
+    replay_path = tmp_path / "replay.html"
+    saved = export_html_replay(env, focal_fn, focal_obs, opp_fn, opp_obs, replay_path, seed=0, max_steps=64)
+    assert saved.exists()
+    assert saved.stat().st_size > 1000
+
+    _, act_fn, meta = load_actor_inference_fn(actor_ckpt, env_id="red_4p")
+    assert meta["critic_mode"] == "oracle"
+    state = env.init(jax.random.PRNGKey(0))
+    action = int(act_fn(state, jax.random.PRNGKey(1)))
+    assert bool(state.legal_action_mask[action])
+
+
+def test_smoke_train_shared_placement_and_resume_transfer(tmp_path: Path):
+    # Verify full_resume and cross-stage actor_transfer directly (fast, no extra pmap compile).
+    env = mahjax.make("red_4p", round_mode="single", order_points=[0, 0, 0, 0])
+    cfg_oracle = build_config(
+        preset="smoke",
+        overrides={**FAST_OVERRIDES, "critic_mode": "oracle", "checkpoint_dir": str(tmp_path / "ckpt")},
+    )
+    models = build_models(cfg_oracle, env.num_actions, dtype=jnp.float32)
+    params = models.init_params(jax.random.PRNGKey(0))
+    full_path, actor_path = save_checkpoint(
+        tmp_path / "ckpt",
+        step=7,
+        full_params=params,
+        actor_params=models.extract_actor_params(params),
+        cfg=cfg_oracle,
+    )
+
+    fresh_params = models.init_params(jax.random.PRNGKey(1))
+    resumed, start_step, mode = load_params_for_resume(full_path, fresh_params, "oracle")
+    assert mode == "full_resume"
+    assert start_step == 7
+    np.testing.assert_allclose(
+        np.asarray(resumed["critic"]["params"]["Dense_1"]["kernel"]),
+        np.asarray(params["critic"]["params"]["Dense_1"]["kernel"]),
+    )
+
+    transferred, t_step, t_mode = load_params_for_resume(actor_path, fresh_params, "oracle")
+    assert t_mode == "actor_transfer"
+    assert t_step == 0
+    np.testing.assert_allclose(
+        np.asarray(transferred["actor"]["params"]["Dense_1"]["kernel"]),
+        np.asarray(params["actor"]["params"]["Dense_1"]["kernel"]),
+    )
+    np.testing.assert_allclose(
+        np.asarray(transferred["critic"]["params"]["Dense_1"]["kernel"]),
+        np.asarray(fresh_params["critic"]["params"]["Dense_1"]["kernel"]),
+    )
+
+    # Verify shared-backbone PPO with placement_only objective runs cleanly.
+    ckpt_dir = tmp_path / "shared_ckpts"
+    cfg_shared = build_config(
+        preset="smoke",
+        overrides={
+            **FAST_OVERRIDES,
+            "critic_mode": "shared",
+            "objective": "placement_only",
+            "num_updates": 1,
+            "save_interval": 1,
+            "pool_fraction": 0.0,
+            "checkpoint_dir": str(ckpt_dir),
+        },
+    )
+    train(cfg_shared)
+    actor_ckpt = ckpt_dir / "actor_latest.msgpack"
+    assert actor_ckpt.exists()
+    _, act_fn, meta = load_actor_inference_fn(actor_ckpt, env_id="red_4p")
+    assert meta["critic_mode"] == "shared"
+    state = env.init(jax.random.PRNGKey(5))
+    action = int(act_fn(state, jax.random.PRNGKey(6)))
+    assert bool(state.legal_action_mask[action])

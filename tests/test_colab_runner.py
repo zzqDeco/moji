@@ -1,0 +1,86 @@
+"""Tests for Google Colab runner orchestration and post-training keep-alive loop."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from moji.colab_runner import _train_with_oom_backoff, detect_colab_preset, keep_alive_loop
+from moji.colab_runner import main as colab_main
+from moji.config import build_config, validate_for_devices
+
+
+def test_colab_g4_preset_and_oom_backoff():
+    cfg = build_config("colab_g4")
+    validate_for_devices(cfg, 1)
+    assert cfg.num_envs == 16384
+    assert cfg.minibatch_size == 8192
+    assert cfg.channels == 384
+    assert cfg.blocks == 12
+    assert cfg.dtype == "bfloat16"
+
+    # On macOS CPU CI, auto-detection resolves cleanly to smoke.
+    assert detect_colab_preset() == "smoke"
+
+    seen_envs: list[int] = []
+
+    def fake_train(c):
+        seen_envs.append(c.num_envs)
+        if c.num_envs > 8192:
+            raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory while allocating buffer")
+
+    used = _train_with_oom_backoff(cfg, train_fn=fake_train)
+    assert seen_envs == [16384, 12288, 8192]
+    assert used.num_envs == 8192
+    assert used.minibatch_size == 8192
+
+
+def test_colab_runner_two_stage_and_keep_alive(tmp_path: Path):
+    save_dir = tmp_path / "colab_run"
+    colab_main(
+        [
+            "--preset",
+            "smoke",
+            "--save-dir",
+            str(save_dir),
+            "--stage1-updates",
+            "1",
+            "--stage2-updates",
+            "1",
+            "--final-eval-seeds",
+            "1",
+            "--keep-alive",
+            "--keep-alive-interval",
+            "0.02",
+            "--max-keep-alive-ticks",
+            "2",
+            "channels=16",
+            "blocks=1",
+            "num_envs=4",
+            "num_steps=8",
+            "minibatch_size=16",
+            "eval_interval=0",
+            "pool_fraction=0.0",
+        ]
+    )
+
+    assert (save_dir / "stage1" / "actor_latest.msgpack").exists()
+    assert (save_dir / "stage2" / "actor_latest.msgpack").exists()
+    assert (save_dir / "final_eval.json").exists()
+    assert (save_dir / "replay.html").exists()
+
+    status = json.loads((save_dir / "run_status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "completed"
+
+    heartbeat = json.loads((save_dir / "heartbeat.json").read_text(encoding="utf-8"))
+    assert heartbeat["tick"] == 2
+    assert heartbeat["status"] == "completed"
+
+
+def test_keep_alive_stops_on_sentinel(tmp_path: Path):
+    save_dir = tmp_path / "sentinel_dir"
+    save_dir.mkdir(parents=True, exist_ok=True)
+    (save_dir / "STOP_KEEP_ALIVE").write_text("stop\n", encoding="utf-8")
+
+    ticks = keep_alive_loop(save_dir, status_label="completed", interval_sec=0.01, max_ticks=10)
+    assert ticks == 0

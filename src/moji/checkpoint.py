@@ -1,0 +1,182 @@
+"""Checkpoint saving, loading, and cross-stage actor transfer utilities."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+import jax
+import jax.numpy as jnp
+import mahjax
+from flax import serialization
+
+from moji.config import TrainConfig
+from moji.features import PUBLIC_CHANNELS, extract_public_features
+from moji.network import PolicyNet, SharedActorCritic
+
+
+def _meta_path(path: Path) -> Path:
+    return path.with_suffix(".json")
+
+
+def _write_meta(path: Path, meta: dict[str, Any]) -> None:
+    _meta_path(path).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def save_checkpoint(
+    checkpoint_dir: str | Path,
+    step: int,
+    full_params: Any,
+    actor_params: Any,
+    cfg: TrainConfig,
+) -> tuple[Path, Path]:
+    """Save full training params and standalone actor weights with JSON metadata."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    base_meta = {
+        "step": int(step),
+        "critic_mode": cfg.critic_mode,
+        "channels": int(cfg.channels),
+        "blocks": int(cfg.blocks),
+        "num_bins": int(cfg.num_bins),
+        "env": cfg.env,
+        "round_mode": cfg.round_mode,
+        "order_points": list(cfg.order_points),
+        "objective": cfg.objective,
+    }
+
+    full_path = ckpt_dir / f"ckpt_{step:06d}.msgpack"
+    full_path.write_bytes(serialization.to_bytes(jax.device_get(full_params)))
+    _write_meta(full_path, {**base_meta, "kind": "full"})
+
+    actor_bytes = serialization.to_bytes(jax.device_get(actor_params))
+    actor_meta = {**base_meta, "kind": "actor"}
+
+    actor_path = ckpt_dir / f"actor_{step:06d}.msgpack"
+    actor_path.write_bytes(actor_bytes)
+    _write_meta(actor_path, actor_meta)
+
+    latest_path = ckpt_dir / "actor_latest.msgpack"
+    latest_path.write_bytes(actor_bytes)
+    _write_meta(latest_path, actor_meta)
+
+    return full_path, actor_path
+
+
+def read_metadata(checkpoint_path: str | Path) -> dict[str, Any]:
+    """Read companion JSON metadata if it exists next to the checkpoint."""
+    meta_file = _meta_path(Path(checkpoint_path))
+    if meta_file.exists():
+        return json.loads(meta_file.read_text(encoding="utf-8"))
+    return {}
+
+
+def _is_shared_param_tree(params: Any) -> bool:
+    if not isinstance(params, dict):
+        return False
+    inner = params.get("params", {})
+    return isinstance(inner, dict) and "Dense_2" in inner and "Dense_3" in inner
+
+
+def load_actor_inference_fn(
+    checkpoint_path: str | Path,
+    env_id: str | None = None,
+) -> tuple[Callable[[dict[str, Any]], jax.Array], Callable[[Any, jax.Array], jax.Array], dict[str, Any]]:
+    """Load actor weights in float32 and return `(policy_fn, act_fn, metadata)`.
+
+    - `policy_fn(obs_batch)` maps batched Mahjax obs dicts to logits `(batch, num_actions)`.
+    - `act_fn(state, key)` plays one state greedily using masked argmax (for Mahjax UI).
+    """
+    path = Path(checkpoint_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+
+    meta = read_metadata(path)
+    resolved_env_id = env_id or meta.get("env", "red_4p")
+    env = mahjax.make(resolved_env_id)
+    num_actions = env.num_actions
+
+    restored = serialization.msgpack_restore(path.read_bytes())
+    if isinstance(restored, dict) and "actor" in restored and "critic" in restored:
+        actor_params = restored["actor"]
+        critic_mode = meta.get("critic_mode", "oracle")
+    else:
+        actor_params = restored
+        critic_mode = meta.get("critic_mode", "shared" if _is_shared_param_tree(actor_params) else "oracle")
+
+    channels = int(meta.get("channels", 256))
+    blocks = int(meta.get("blocks", 9))
+    num_bins = int(meta.get("num_bins", 193))
+
+    if critic_mode == "shared" or _is_shared_param_tree(actor_params):
+        shared = SharedActorCritic(
+            num_actions=num_actions,
+            num_bins=num_bins,
+            channels=channels,
+            blocks=blocks,
+            dtype=jnp.float32,
+        )
+        # Validate parameter structure eagerly against a dummy forward pass.
+        _ = shared.apply(actor_params, jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=jnp.float32))
+
+        def _forward_logits(x: jax.Array) -> jax.Array:
+            return shared.apply(actor_params, x)[0]
+    else:
+        policy = PolicyNet(
+            num_actions=num_actions,
+            channels=channels,
+            blocks=blocks,
+            dtype=jnp.float32,
+        )
+        _ = policy.apply(actor_params, jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=jnp.float32))
+
+        def _forward_logits(x: jax.Array) -> jax.Array:
+            return policy.apply(actor_params, x)
+
+    def policy_fn(obs_batch: dict[str, Any]) -> jax.Array:
+        x = jax.vmap(extract_public_features)(obs_batch)
+        return _forward_logits(x)
+
+    @jax.jit
+    def act_fn(state: Any, key: jax.Array) -> jax.Array:
+        del key
+        obs = env.observe(state)
+        logits = _forward_logits(extract_public_features(obs)[None])[0]
+        return jnp.argmax(jnp.where(state.legal_action_mask, logits, -jnp.inf)).astype(jnp.int32)
+
+    return policy_fn, act_fn, meta
+
+
+def load_params_for_resume(resume_path: str | Path, target_params: Any, critic_mode: str) -> tuple[Any, int, str]:
+    """Restore full checkpoint params or transfer actor-only weights into `target_params`.
+
+    Returns `(loaded_params, start_step, mode_description)`.
+    """
+    path = Path(resume_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Resume checkpoint not found: {path}")
+
+    meta = read_metadata(path)
+    raw = path.read_bytes()
+    start_step = int(meta.get("step", 0))
+
+    try:
+        loaded = serialization.from_bytes(target_params, raw)
+        return loaded, start_step, "full_resume"
+    except Exception:
+        if critic_mode != "oracle":
+            raise
+
+    # Fall back to cross-stage actor transfer (keep freshly initialized critic).
+    restored = serialization.msgpack_restore(raw)
+    if isinstance(restored, dict) and "actor" in restored and "critic" in restored:
+        actor_candidate = restored["actor"]
+    else:
+        actor_candidate = restored
+
+    actor_bytes = serialization.to_bytes(actor_candidate)
+    new_actor = serialization.from_bytes(target_params["actor"], actor_bytes)
+    merged = {"actor": new_actor, "critic": target_params["critic"]}
+    return merged, 0, "actor_transfer"

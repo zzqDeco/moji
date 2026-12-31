@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moji"
+version = "0.1.0"
+description = "Pure-RL (zero human data) Riichi Mahjong training framework built on JAX and Mahjax"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mahjax==0.4.1",
+    "jax>=0.4.28",
+    "flax>=0.10.0",
+    "optax>=0.2.2",
+    "omegaconf>=2.3.0",
+    "pydantic>=2.6.0",
+]
+
+[project.optional-dependencies]
+cuda12 = [
+    "jax[cuda12]>=0.4.28",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+moji-train = "moji.train:main"
+moji-eval = "moji.evaluate:main"
+moji-ui = "moji.ui:main"
+moji-colab = "moji.colab_runner:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
