@@ -1,4 +1,4 @@
-"""Core PPO machinery: terminal-aware auto-reset, opponent pool rollout, per-seat GAE, HL-Gauss loss."""
+"""Core PPO machinery: terminal-aware auto-reset, L2-resident chunked rollout/SGD, opponent pool, GAE, HL-Gauss."""
 
 from __future__ import annotations
 
@@ -9,8 +9,12 @@ import jax
 import jax.numpy as jnp
 from flax.training.train_state import TrainState
 
-from moji.config import TrainConfig
-from moji.features import append_oracle_channels, extract_public_features
+from moji.config import TrainConfig, resolve_dtype
+from moji.features import (
+    append_oracle_channels,
+    extract_oracle_extra,
+    extract_public_features,
+)
 from moji.network import ModelBundle
 
 
@@ -154,19 +158,38 @@ def make_train_step(
     cfg: TrainConfig,
     num_devices: int,
 ):
-    """Build a `jax.pmap`-compiled PPO train step supporting Oracle Critic & Opponent Pool."""
+    """Build a `jax.pmap`-compiled PPO train step supporting fused_oracle, legacy oracle, and shared."""
     envs_per_device = cfg.num_envs // num_devices
     mb_per_device = cfg.minibatch_size // num_devices
     num_minibatches = (envs_per_device * cfg.num_steps) // mb_per_device
+    micro_size = min(cfg.microbatch_size, mb_per_device) if cfg.microbatch_size is not None else mb_per_device
+    num_micro = mb_per_device // micro_size
+    rollout_chunk = min(micro_size, envs_per_device)
+    num_r_chunks = envs_per_device // rollout_chunk
+
+    feat_dtype = resolve_dtype(cfg.dtype)
     bins = jnp.linspace(cfg.value_min, cfg.value_max, cfg.num_bins)
     step_fn = make_stepping_fn(env, cfg)
     seat_mask, pure_envs = build_learner_seat_mask(envs_per_device, cfg.pool_fraction)
     has_pool_slice = pure_envs < envs_per_device
-    is_oracle = cfg.critic_mode == "oracle"
+
+    is_fused_oracle = cfg.critic_mode == "fused_oracle"
+    is_legacy_oracle = cfg.critic_mode == "oracle"
+    uses_privileged = is_fused_oracle or is_legacy_oracle
     switch_step = cfg.switch_at * num_minibatches * cfg.ppo_epochs
 
     def observe_fn(state: Any) -> dict[str, jax.Array]:
-        return env.observe_privileged(state) if is_oracle else env.observe(state)
+        return env.observe_privileged(state) if uses_privileged else env.observe(state)
+
+    def _extract_pair(obs_batch: dict[str, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        pub_x = jax.vmap(lambda o: extract_public_features(o, dtype=feat_dtype))(obs_batch)
+        if is_fused_oracle:
+            critic_x = jax.vmap(lambda o: extract_oracle_extra(o, dtype=feat_dtype))(obs_batch)
+        elif is_legacy_oracle:
+            critic_x = jax.vmap(lambda px, o: append_oracle_channels(px, o, dtype=feat_dtype))(pub_x, obs_batch)
+        else:
+            critic_x = pub_x
+        return pub_x, critic_x
 
     def ent_coef_at(step: jax.Array) -> jax.Array:
         return jnp.where(step < switch_step, cfg.ent_coef, cfg.ent_coef_final)
@@ -178,13 +201,27 @@ def make_train_step(
         use_opp: jax.Array,
         key: jax.Array,
     ) -> tuple[Any, Transition]:
+        def _eval_chunk(state_chunk: Any) -> tuple[dict[str, jax.Array], jax.Array, jax.Array]:
+            obs_c = jax.vmap(observe_fn)(state_chunk)
+            pub_c, critic_c = _extract_pair(obs_c)
+            logits_c, value_logits_c = models.apply_both(params, pub_c, critic_c, None, True)
+            return obs_c, logits_c, value_logits_c
+
         def step(state: Any, step_key: jax.Array):
             action_key, opp_key, env_key = jax.random.split(step_key, 3)
-            obs = jax.vmap(observe_fn)(state)
-            pub_x = jax.vmap(extract_public_features)(obs)
-            critic_x = jax.vmap(append_oracle_channels)(pub_x, obs) if is_oracle else pub_x
 
-            logits, value_logits = models.apply_both(params, pub_x, critic_x)
+            if num_r_chunks > 1:
+                state_chunks = jax.tree.map(
+                    lambda x: x.reshape(num_r_chunks, rollout_chunk, *x.shape[1:]),
+                    state,
+                )
+                obs_chunks, logits_chunks, value_chunks = jax.lax.map(_eval_chunk, state_chunks)
+                obs = jax.tree.map(lambda x: x.reshape(envs_per_device, *x.shape[2:]), obs_chunks)
+                logits = logits_chunks.reshape(envs_per_device, -1)
+                value_logits = value_chunks.reshape(envs_per_device, -1)
+            else:
+                obs, logits, value_logits = _eval_chunk(state)
+
             log_probs = log_policy(logits, state.legal_action_mask)
             action = jax.random.categorical(action_key, log_probs)
             value = (jax.nn.softmax(value_logits) * bins).sum(axis=1)
@@ -192,10 +229,19 @@ def make_train_step(
             if has_pool_slice:
                 seat_is_learner = seat_mask[jnp.arange(envs_per_device), state.current_player]
                 is_learner = jnp.where(use_opp, seat_is_learner, jnp.bool_(True))
-                opp_logits = models.apply_actor(opp_actor_params, pub_x[pure_envs:])
-                opp_log_probs = log_policy(opp_logits, state.legal_action_mask[pure_envs:])
-                opp_action = jax.random.categorical(opp_key, opp_log_probs)
-                pool_action = jnp.where(is_learner[pure_envs:], action[pure_envs:], opp_action)
+
+                def _run_opp(_: Any) -> jax.Array:
+                    obs_pool = jax.tree.map(lambda x: x[pure_envs:], obs)
+                    pub_pool = jax.vmap(lambda o: extract_public_features(o, dtype=feat_dtype))(obs_pool)
+                    opp_logits = models.apply_actor(opp_actor_params, pub_pool)
+                    opp_log_probs = log_policy(opp_logits, state.legal_action_mask[pure_envs:])
+                    opp_action = jax.random.categorical(opp_key, opp_log_probs)
+                    return jnp.where(is_learner[pure_envs:], action[pure_envs:], opp_action)
+
+                def _skip_opp(_: Any) -> jax.Array:
+                    return action[pure_envs:]
+
+                pool_action = jax.lax.cond(use_opp, _run_opp, _skip_opp, operand=None)
                 action = action.at[pure_envs:].set(pool_action)
             else:
                 is_learner = jnp.ones((envs_per_device,), dtype=jnp.bool_)
@@ -219,11 +265,15 @@ def make_train_step(
 
         return jax.lax.scan(step, env_state, jax.random.split(key, cfg.num_steps))
 
-    def loss_fn(params: Any, minibatch: tuple[Transition, jax.Array, jax.Array, jax.Array], ent_coef: jax.Array):
-        t, advantage, target, train_mask = minibatch
-        pub_x = jax.vmap(extract_public_features)(t.obs)
-        critic_x = jax.vmap(append_oracle_channels)(pub_x, t.obs) if is_oracle else pub_x
-        logits, value_logits = models.apply_both(params, pub_x, critic_x)
+    def loss_fn(
+        params: Any,
+        microbatch: tuple[Transition, jax.Array, jax.Array, jax.Array],
+        ent_coef: jax.Array,
+        drop_key: jax.Array,
+    ):
+        t, advantage, target, train_mask = microbatch
+        pub_x, critic_x = _extract_pair(t.obs)
+        logits, value_logits = models.apply_both(params, pub_x, critic_x, drop_key, False)
 
         log_probs = log_policy(logits, t.legal)
         log_ratio = select_action_value(log_probs, t.action) - t.log_prob
@@ -268,17 +318,47 @@ def make_train_step(
 
         data = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), (t, advantage, target, train_mask))
         num_samples = cfg.num_steps * envs_per_device
+        grad_and_val = jax.grad(loss_fn, has_aux=True)
 
-        def sgd_step(ts: TrainState, rows: jax.Array):
-            minibatch = jax.tree.map(lambda x: x[rows], data)
+        def sgd_step(ts: TrainState, step_inputs: tuple[jax.Array, jax.Array]):
+            rows, sgd_key = step_inputs
             ent_coef = ent_coef_at(ts.step)
-            grads, metrics = jax.grad(loss_fn, has_aux=True)(ts.params, minibatch, ent_coef)
+            if num_micro == 1:
+                minibatch = jax.tree.map(lambda x: x[rows], data)
+                grads, metrics = grad_and_val(ts.params, minibatch, ent_coef, sgd_key)
+            else:
+                micro_rows = rows.reshape(num_micro, micro_size)
+                micro_keys = jax.random.split(sgd_key, num_micro)
+                init_grads = jax.tree.map(jnp.zeros_like, ts.params)
+                init_metrics = {
+                    "policy_loss": jnp.float32(0.0),
+                    "value_loss": jnp.float32(0.0),
+                    "entropy": jnp.float32(0.0),
+                    "kl": jnp.float32(0.0),
+                }
+
+                def accum_step(carry, item):
+                    g_acc, m_acc = carry
+                    m_rows, m_key = item
+                    microbatch = jax.tree.map(lambda x: x[m_rows], data)
+                    g, m = grad_and_val(ts.params, microbatch, ent_coef, m_key)
+                    g_acc = jax.tree.map(lambda a, b: a + b, g_acc, g)
+                    m_acc = jax.tree.map(lambda a, b: a + b, m_acc, m)
+                    return (g_acc, m_acc), None
+
+                (g_sum, m_sum), _ = jax.lax.scan(accum_step, (init_grads, init_metrics), (micro_rows, micro_keys))
+                inv = jnp.float32(1.0 / num_micro)
+                grads = jax.tree.map(lambda x: x * inv, g_sum)
+                metrics = jax.tree.map(lambda x: x * inv, m_sum)
+
             grads = jax.lax.pmean(grads, "device")
             return ts.apply_gradients(grads=grads), metrics
 
         def epoch_step(ts: TrainState, epoch_key: jax.Array):
-            rows = jax.random.permutation(epoch_key, num_samples).reshape(num_minibatches, -1)
-            return jax.lax.scan(sgd_step, ts, rows)
+            perm_key, drop_key = jax.random.split(epoch_key)
+            rows = jax.random.permutation(perm_key, num_samples).reshape(num_minibatches, -1)
+            sgd_keys = jax.random.split(drop_key, num_minibatches)
+            return jax.lax.scan(sgd_step, ts, (rows, sgd_keys))
 
         train_state, epoch_metrics = jax.lax.scan(epoch_step, train_state, jax.random.split(key, cfg.ppo_epochs))
         metrics = jax.lax.pmean(jax.tree.map(jnp.mean, epoch_metrics), "device")

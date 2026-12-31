@@ -27,12 +27,16 @@ FAST_OVERRIDES = {
 
 
 def test_smoke_train_oracle_pool_eval_and_html(tmp_path: Path):
-    ckpt_dir = tmp_path / "oracle_ckpts"
+    ckpt_dir = tmp_path / "fused_oracle_ckpts"
     cfg = build_config(
         preset="smoke",
         overrides={
             **FAST_OVERRIDES,
-            "critic_mode": "oracle",
+            "critic_mode": "fused_oracle",
+            "oracle_channels": 16,
+            "oracle_blocks": 1,
+            "oracle_dropout": 0.25,
+            "microbatch_size": 4,
             "num_updates": 2,
             "save_interval": 2,
             "pool_fraction": 0.5,
@@ -72,7 +76,7 @@ def test_smoke_train_oracle_pool_eval_and_html(tmp_path: Path):
     assert saved.stat().st_size > 1000
 
     _, act_fn, meta = load_actor_inference_fn(actor_ckpt, env_id="red_4p")
-    assert meta["critic_mode"] == "oracle"
+    assert meta["critic_mode"] == "fused_oracle"
     state = env.init(jax.random.PRNGKey(0))
     action = int(act_fn(state, jax.random.PRNGKey(1)))
     assert bool(state.legal_action_mask[action])

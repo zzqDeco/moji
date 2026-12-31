@@ -20,9 +20,12 @@ class TrainConfig(BaseModel, extra="forbid"):
     reward_scale: float = 320.0
 
     # Architecture & Cold-Start Priors
-    critic_mode: Literal["oracle", "shared"] = "oracle"
+    critic_mode: Literal["fused_oracle", "oracle", "shared"] = "fused_oracle"
     channels: int = 256
     blocks: int = 9
+    oracle_channels: int = 128
+    oracle_blocks: int = 2
+    oracle_dropout: float = 0.25
     num_bins: int = 193
     value_min: float = -3.0
     value_max: float = 3.0
@@ -40,6 +43,7 @@ class TrainConfig(BaseModel, extra="forbid"):
     num_envs: int = 2048
     num_steps: int = 256
     minibatch_size: int = 2048
+    microbatch_size: int | None = None
     ppo_epochs: int = 1
     num_updates: int = 6000
     switch_at: int = 5000
@@ -70,6 +74,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "minibatch_size": 32,
         "channels": 32,
         "blocks": 2,
+        "oracle_channels": 16,
+        "oracle_blocks": 1,
         "num_updates": 4,
         "switch_at": 3,
         "log_interval": 1,
@@ -95,7 +101,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "num_envs": 2048,
         "num_steps": 256,
         "minibatch_size": 2048,
-        "ppo_epochs": 2,
+        "ppo_epochs": 1,
         "num_updates": 6000,
         "switch_at": 5000,
     },
@@ -109,18 +115,21 @@ PRESETS: dict[str, dict[str, Any]] = {
         "switch_at": 5000,
     },
     "colab_g4": {
+        "critic_mode": "fused_oracle",
+        "oracle_dropout": 0.25,
         "round_mode": "half",
-        "num_envs": 16384,
+        "num_envs": 8192,
         "num_steps": 256,
-        "minibatch_size": 8192,
-        "ppo_epochs": 2,
-        "channels": 384,
-        "blocks": 12,
+        "minibatch_size": 4096,
+        "microbatch_size": 2048,
+        "ppo_epochs": 1,
+        "channels": 320,
+        "blocks": 10,
         "dtype": "bfloat16",
-        "lr": 3e-4,
-        "lr_final": 3e-5,
-        "num_updates": 3000,
-        "switch_at": 2400,
+        "lr": 2.5e-4,
+        "lr_final": 2.5e-5,
+        "num_updates": 4000,
+        "switch_at": 3200,
         "save_interval": 100,
         "eval_interval": 100,
         "eval_seeds": 256,
@@ -130,7 +139,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "num_envs": 4096,
         "num_steps": 256,
         "minibatch_size": 4096,
-        "ppo_epochs": 2,
+        "microbatch_size": 2048,
+        "ppo_epochs": 1,
         "channels": 256,
         "blocks": 9,
         "dtype": "bfloat16",
@@ -145,7 +155,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "num_envs": 2048,
         "num_steps": 256,
         "minibatch_size": 2048,
-        "ppo_epochs": 2,
+        "ppo_epochs": 1,
         "channels": 256,
         "blocks": 9,
         "dtype": "bfloat16",
@@ -160,7 +170,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "num_envs": 1024,
         "num_steps": 128,
         "minibatch_size": 1024,
-        "ppo_epochs": 2,
+        "ppo_epochs": 1,
         "channels": 192,
         "blocks": 6,
         "dtype": "float32",
@@ -192,6 +202,8 @@ def validate_for_devices(cfg: TrainConfig, num_devices: int) -> None:
         raise ValueError(f"placement_rewards must have length 4, got {cfg.placement_rewards}")
     if not (0.0 <= cfg.pool_fraction <= 1.0):
         raise ValueError(f"pool_fraction must be in [0, 1], got {cfg.pool_fraction}")
+    if not (0.0 <= cfg.oracle_dropout < 1.0):
+        raise ValueError(f"oracle_dropout must be in [0, 1), got {cfg.oracle_dropout}")
     if cfg.num_envs % num_devices != 0:
         raise ValueError(f"num_envs ({cfg.num_envs}) must be divisible by num_devices ({num_devices})")
     if cfg.minibatch_size % num_devices != 0:
@@ -204,6 +216,19 @@ def validate_for_devices(cfg: TrainConfig, num_devices: int) -> None:
             f"Per-device rollout size ({envs_per_device} * {cfg.num_steps} = {total_per_device}) "
             f"must be divisible by per-device minibatch_size ({mb_per_device})"
         )
+    if cfg.microbatch_size is not None:
+        if cfg.microbatch_size < 1:
+            raise ValueError(f"microbatch_size must be >= 1, got {cfg.microbatch_size}")
+        if mb_per_device % cfg.microbatch_size != 0:
+            raise ValueError(
+                f"Per-device minibatch_size ({mb_per_device}) must be divisible by "
+                f"microbatch_size ({cfg.microbatch_size})"
+            )
+        if envs_per_device % cfg.microbatch_size != 0:
+            raise ValueError(
+                f"Per-device num_envs ({envs_per_device}) must be divisible by "
+                f"microbatch_size ({cfg.microbatch_size})"
+            )
 
 
 def build_config(preset: str | None = None, overrides: dict[str, Any] | None = None) -> TrainConfig:

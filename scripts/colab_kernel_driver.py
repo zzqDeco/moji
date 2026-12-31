@@ -22,13 +22,13 @@ CMD = [
     "--save-dir",
     str(RUN_DIR),
     "--stage1-updates",
-    "400",
+    "0",
     "--stage2-updates",
-    "3000",
+    "4000",
     "--final-eval-seeds",
     "500",
     "--keep-alive",
-    "log_interval=5",
+    "log_interval=2",
 ]
 
 
