@@ -11,7 +11,9 @@ from pathlib import Path
 RUN_DIR = Path("/content/runs/g4_oracle_v1")
 PID_FILE = RUN_DIR / "moji.pid"
 LOG_FILE = RUN_DIR / "train.log"
+OFFSET_FILE = RUN_DIR / ".driver_log_offset"
 STOP_FILE = RUN_DIR / "STOP_KEEP_ALIVE"
+LEASE_SEC = float(os.environ.get("MOJI_DRIVER_LEASE_SEC", "1500"))
 
 CMD = [
     "moji-colab",
@@ -87,13 +89,27 @@ def _ensure_process() -> int:
 def main() -> None:
     pid = _ensure_process()
     offset = 0
+    if OFFSET_FILE.exists():
+        try:
+            offset = int(OFFSET_FILE.read_text(encoding="utf-8").strip())
+        except ValueError:
+            offset = 0
     if LOG_FILE.exists():
-        # Start from the beginning on initial attach if log is small, else tail recent 4 KB.
         size = LOG_FILE.stat().st_size
-        offset = max(0, size - 4096)
+        if offset <= 0 or offset > size:
+            offset = max(0, size - 4096)
 
+    lease_start = time.monotonic()
     last_emit = time.monotonic()
     while not STOP_FILE.exists():
+        if LEASE_SEC > 0 and (time.monotonic() - lease_start) >= LEASE_SEC:
+            print(
+                f"[colab-driver] Completed {int(LEASE_SEC)}s WebSocket lease; "
+                f"rotating connection with fresh proxy token (PID {pid} continues uninterrupted).",
+                flush=True,
+            )
+            return
+
         emitted = False
         if LOG_FILE.exists():
             with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fp:
@@ -102,6 +118,7 @@ def main() -> None:
                 if chunk:
                     print(chunk, end="", flush=True)
                     offset = fp.tell()
+                    OFFSET_FILE.write_text(f"{offset}\n", encoding="utf-8")
                     emitted = True
                     last_emit = time.monotonic()
 
