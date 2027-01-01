@@ -392,32 +392,32 @@ class TileHistoryCrossReadout(nn.Module):
         q_len = c_len * num_tiles
 
         cos_t, sin_t, cos_w, sin_w = precompute_2d_rope(tau_q, wind_q, self.head_dim)
-        rope_rep = (
-            jnp.repeat(cos_t, num_tiles, axis=1),
-            jnp.repeat(sin_t, num_tiles, axis=1),
-            jnp.repeat(cos_w, num_tiles, axis=1),
-            jnp.repeat(sin_w, num_tiles, axis=1),
-        )
-        q_flat = q_tiles_normed.reshape(bsz, q_len, self.num_kv_heads, self.head_dim)
-        q_rot = apply_precomputed_2d_rope(q_flat, rope_rep)
-        q_hf = jnp.swapaxes(q_rot, 1, 2)  # (B, G, C * 34, D)
+        rope_5d = (cos_t[:, :, None], sin_t[:, :, None], cos_w[:, :, None], sin_w[:, :, None])
+        q_rot = apply_precomputed_2d_rope(q_tiles_normed, rope_5d)
+        q_hf = jnp.swapaxes(q_rot.reshape(bsz, q_len, self.num_kv_heads, self.head_dim), 1, 2)  # (B, G, C * 34, D)
 
         scale = jnp.float32(self.head_dim**-0.5)
         ev_len = k_ev.shape[2]
-        scores_ev = (
-            jnp.einsum("bgqd,bgkd->bgqk", q_hf, k_ev, preferred_element_type=jnp.float32) * scale
-        ).reshape(bsz, self.num_kv_heads, c_len, num_tiles, ev_len)
-        scores_ev = jnp.where(q_to_ev_mask[:, None, :, None, :], scores_ev, jnp.float32(-1e9))
+        ev_plus_1 = ev_len + 1
+        k_sink_b = jnp.broadcast_to(
+            self.k_sink.astype(k_ev.dtype)[None, :, None, :],
+            (bsz, self.num_kv_heads, 1, self.head_dim),
+        )
+        v_sink_b = jnp.zeros((bsz, self.num_kv_heads, 1, self.head_dim), dtype=v_ev.dtype)
+        k_all = jnp.concatenate([k_ev, k_sink_b], axis=2)
+        v_all = jnp.concatenate([v_ev, v_sink_b], axis=2)
+        mask_all = jnp.concatenate([q_to_ev_mask, jnp.ones((bsz, c_len, 1), dtype=jnp.bool_)], axis=-1)
 
-        scores_sink = (
-            jnp.einsum("bgqd,gd->bgq", q_hf, self.k_sink.astype(jnp.float32), preferred_element_type=jnp.float32)
-            * scale
-        ).reshape(bsz, self.num_kv_heads, c_len, num_tiles, 1)
-
-        weights_all = jax.nn.softmax(jnp.concatenate([scores_ev, scores_sink], axis=-1), axis=-1)
-        w_ev = weights_all[..., :ev_len].astype(self.dtype).reshape(bsz, self.num_kv_heads, q_len, ev_len)
-
-        ctx_hf = jnp.einsum("bgqk,bgkd->bgqd", w_ev, v_ev, preferred_element_type=jnp.float32).astype(self.dtype)
+        scores = (
+            jnp.einsum("bgqd,bgkd->bgqk", q_hf, k_all, preferred_element_type=jnp.float32) * scale
+        ).reshape(bsz, self.num_kv_heads, c_len, num_tiles, ev_plus_1)
+        scores = jnp.where(mask_all[:, None, :, None, :], scores, jnp.float32(-1e9))
+        weights = jax.nn.softmax(scores, axis=-1).astype(self.dtype).reshape(
+            bsz, self.num_kv_heads, q_len, ev_plus_1
+        )
+        ctx_hf = jnp.einsum("bgqk,bgkd->bgqd", weights, v_all, preferred_element_type=jnp.float32).astype(
+            self.dtype
+        )
         ctx_tiles = jnp.swapaxes(ctx_hf, 1, 2).reshape(bsz, c_len, num_tiles, self.num_kv_heads * self.head_dim)
         out = self.out_proj(ctx_tiles).reshape(bsz, c_len, num_tiles * self.out_per_tile)
         return self.out_norm(out).astype(jnp.float32)
@@ -483,6 +483,15 @@ class GQAAttention2DRoPE(nn.Module):
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         q, k, v = self._project_qkv(x, rope)
         return self._attend(q, k, v, attn_mask), jnp.swapaxes(k, 1, 2), jnp.swapaxes(v, 1, 2)
+
+    def forward_masked_only(
+        self,
+        x: jax.Array,
+        rope: RopeCache,
+        attn_mask: jax.Array,
+    ) -> jax.Array:
+        q, k, v = self._project_qkv(x, rope)
+        return self._attend(q, k, v, attn_mask)
 
     def fused_event_and_query_step(
         self,
@@ -573,6 +582,15 @@ class CausalTransformerBlock(nn.Module):
         x = x + attn_out
         x = x + self.ffn(self.ffn_norm(x))
         return x, k, v
+
+    def forward_masked_only(
+        self,
+        x: jax.Array,
+        rope: RopeCache,
+        attn_mask: jax.Array,
+    ) -> jax.Array:
+        x = x + self.attn.forward_masked_only(self.attn_norm(x), rope, attn_mask)
+        return x + self.ffn(self.ffn_norm(x))
 
     def fused_event_and_query_step(
         self,
@@ -667,11 +685,11 @@ class SeqTransformerTrunk(nn.Module):
         rope = precompute_2d_rope(tau, wind, self.d_model // self.num_heads)
         for blk in self.blocks:
             if remat:
-                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked(xi, ri, mi)[0])(
+                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked_only(xi, ri, mi))(
                     blk, x, rope, attn_mask
                 )
             else:
-                x, _, _ = blk.forward_masked(x, rope, attn_mask)
+                x = blk.forward_masked_only(x, rope, attn_mask)
         return x
 
     def forward_sequence_with_top_kv(
@@ -687,11 +705,11 @@ class SeqTransformerTrunk(nn.Module):
         rope = precompute_2d_rope(tau, wind, self.d_model // self.num_heads)
         for blk in self.blocks[:-1]:
             if remat:
-                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked(xi, ri, mi)[0])(
+                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked_only(xi, ri, mi))(
                     blk, x, rope, attn_mask
                 )
             else:
-                x, _, _ = blk.forward_masked(x, rope, attn_mask)
+                x = blk.forward_masked_only(x, rope, attn_mask)
         x, k_top, v_top = self.blocks[-1].forward_masked(x, rope, attn_mask)
         return x, k_top, v_top
 

@@ -52,7 +52,7 @@ def make_seq_train_step(
     num_minibatches = (envs_per_device * cfg.num_steps) // mb_per_device
     micro_size = min(cfg.microbatch_size, mb_per_device) if cfg.microbatch_size is not None else mb_per_device
     num_micro = mb_per_device // micro_size
-    prefill_chunk = min(micro_size, envs_per_device)
+    prefill_chunk = envs_per_device if envs_per_device <= 8192 else min(micro_size, envs_per_device)
     num_prefill_chunks = envs_per_device // prefill_chunk
     encode_chunk = envs_per_device if envs_per_device <= 8192 else micro_size
     num_encode_chunks = envs_per_device // encode_chunk

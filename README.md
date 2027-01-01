@@ -13,7 +13,7 @@
      - **Rollout 阶段**：每桌维护单份 head-first `(B, num_kv_heads, 128, head_dim)` 公牌事件流 **KV Cache**，每步仅 $O(1)$ 单遍融合追加 `0/1` 个新公牌事件并查询 `1` 个私有决策 Token（绝不写入共享缓存）。
      - **SGD 阶段（`seq_ppo.py`）**：将连续 `seq_chunk_len` 步打包为 `[公牌事件池, 私有决策查询]` 定长块，使用 **2D 公私隔离因果掩码**单次并行 Prefill 前反向，与 KV Cache 增量推理及单步评估保持数学等价（`float32` 误差 `< 1e-4`）。
      - **Blackwell / GPU 内核优化**：采用 `OneHotEmbed` 单次 Tensor Core GEMM 消除小词表 `nn.Embed` 反向 `atomicAdd` 写争用、原生 cuDNN 1D `TileConv` 消除 `3×` 显存拼接膨胀、同输入 QKV / SwiGLU 横向融合 GEMM 以及 1× 预计算 2D RoPE，在 RTX PRO 6000 Blackwell G4 上稳态吞吐达 **`~145,000 steps/s`（`~14.5 s/upd`）**。
-     - **`v2` 架构升级（`colab_g4_transformer_v2`）**：将 `CompactTileStem` 扩充至 `5 blocks × 192 ch` 并引入归一化逐牌残差直连（`tile_skip=True`），新增复用顶层公开 KV 的 **34 牌 2D-RoPE 交叉历史读出 + 可学习 Attention Sink**（`tile_cross_attn=True`，`round_step == 0` 严格归零且保持三路 `atol=1e-4` 等价），配合 `minibatch_size=8192`（128 桌独立轨迹/步）与线性熵退火（`ent_schedule="linear"`），同时完全向后兼容 `v1` 断点。
+     - **`v2` 架构升级（`colab_g4_transformer_v2`）**：将 `CompactTileStem` 扩充至 `5 blocks × 192 ch` 并引入归一化逐牌残差直连（`tile_skip=True`），新增复用顶层公开 KV 的 **34 牌 2D-RoPE 交叉历史读出 + 融合 `E+1` 可学习 Attention Sink**（`tile_cross_attn=True`，`round_step == 0` 严格归零且保持三路 `atol=1e-4` 等价），配合 `minibatch_size=4096`（`microbatch_size=4096` 单遍无累加，每轮 512 次梯度更新）、线性熵退火（`ent_schedule="linear"`）与近因加权历史对手池（`pool_sampling="linear"`），同时完全向后兼容 `v1` 断点。
    - **`arch=hybrid_deltanet`（路线 2：分块并行 Gated DeltaNet 循环线性 KV + `TileConv` 混合架构）**：
      - 采用 **Gated DeltaNet** 快权重联想记忆 $S_{t+1} = \alpha_t S_t (I - \beta_t \hat{k}_t \hat{k}_t^\top) + \beta_t v_t \hat{k}_t^\top$，实现 16-token WY 精确分块并行扫描（`gated_deltanet_chunked`）与 $O(1)$ 增量单步递推（`gated_deltanet_recurrent_step`），再用 34 个可学习牌型查询向量从快权重记忆读出每张牌的时序上下文，拼接 `(34, 313)` 紧凑非牌河特征送入 `TileConv` ResNet。
 

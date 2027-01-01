@@ -456,6 +456,9 @@ def test_transformer_v2_preset_and_checkpoint_roundtrip(tmp_path: Path):
     assert cfg_g4_v2.tile_skip is True
     assert cfg_g4_v2.tile_cross_attn is True
     assert cfg_g4_v2.ent_schedule == "linear"
+    assert cfg_g4_v2.minibatch_size == 4096
+    assert cfg_g4_v2.microbatch_size == 4096
+    assert cfg_g4_v2.pool_sampling == "linear"
 
     ckpt_dir = tmp_path / "transformer_v2_ckpts"
     cfg = build_config(

@@ -245,11 +245,12 @@ def find_latest_full_checkpoint(checkpoint_dir: str | Path) -> tuple[Path, int] 
 
 
 def list_actor_snapshots(checkpoint_dir: str | Path, max_step: int | None = None) -> list[tuple[int, Path]]:
-    """Return numbered `actor_XXXXXX.msgpack` snapshots sorted ascending by step."""
+    """Return `actor_XXXXXX.msgpack` (plus rolling `actor_latest.msgpack` if newer) sorted ascending by step."""
     ckpt_dir = Path(checkpoint_dir)
     if not ckpt_dir.is_dir():
         return []
     found: list[tuple[int, Path]] = []
+    seen_steps: set[int] = set()
     for path in ckpt_dir.glob("actor_*.msgpack"):
         m = _NUM_ACTOR_RE.match(path.name)
         if m is None or path.stat().st_size <= 0:
@@ -258,6 +259,16 @@ def list_actor_snapshots(checkpoint_dir: str | Path, max_step: int | None = None
         if max_step is not None and step > max_step:
             continue
         found.append((step, path))
+        seen_steps.add(step)
+
+    latest_path = ckpt_dir / "actor_latest.msgpack"
+    if latest_path.exists() and latest_path.stat().st_size > 0:
+        meta = read_metadata(latest_path)
+        if "step" in meta:
+            step = int(meta["step"])
+            if step > 0 and (max_step is None or step <= max_step) and step not in seen_steps:
+                found.append((step, latest_path))
+
     found.sort(key=lambda item: item[0])
     return found
 

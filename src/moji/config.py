@@ -56,6 +56,7 @@ class TrainConfig(BaseModel, extra="forbid"):
     pool_fraction: float = 0.25
     pool_size: int = 16
     pool_snapshot_interval: int = 50
+    pool_sampling: Literal["uniform", "linear"] = "uniform"
 
     # PPO & Optimization
     num_envs: int = 2048
@@ -271,7 +272,8 @@ PRESETS: dict[str, dict[str, Any]] = {
         "tile_skip": True,
         "tile_cross_attn": True,
         "ent_schedule": "linear",
-        "minibatch_size": 8192,
+        "pool_sampling": "linear",
+        "minibatch_size": 4096,
         "microbatch_size": 4096,
         "ppo_epochs": 1,
         "d_model": 256,
