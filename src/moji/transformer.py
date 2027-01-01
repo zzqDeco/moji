@@ -21,7 +21,14 @@ import jax.numpy as jnp
 import mahjax  # noqa: F401
 from jax.typing import DTypeLike
 
-from moji.deltanet import MAX_ROUND_EVENTS, OneHotEmbed, RMSNorm, SwiGLUFFN, fused_one_hot_embed
+from moji.deltanet import (
+    MAX_ROUND_EVENTS,
+    LinearWeight,
+    OneHotEmbed,
+    RMSNorm,
+    SwiGLUFFN,
+    fused_one_hot_embed,
+)
 from moji.network import (
     OracleEncoder,
     ResBlock,
@@ -335,24 +342,28 @@ class GQAAttention2DRoPE(nn.Module):
     def setup(self) -> None:
         self.head_dim = self.d_model // self.num_heads
         self.num_groups = self.num_heads // self.num_kv_heads
-        self.q_proj = nn.Dense(
-            self.num_heads * self.head_dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype
+        self.q_proj = LinearWeight(
+            self.num_heads * self.head_dim, dtype=self.dtype, kernel_init=orthogonal(1.0)
         )
-        self.k_proj = nn.Dense(
-            self.num_kv_heads * self.head_dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype
+        self.k_proj = LinearWeight(
+            self.num_kv_heads * self.head_dim, dtype=self.dtype, kernel_init=orthogonal(1.0)
         )
-        self.v_proj = nn.Dense(
-            self.num_kv_heads * self.head_dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype
+        self.v_proj = LinearWeight(
+            self.num_kv_heads * self.head_dim, dtype=self.dtype, kernel_init=orthogonal(1.0)
         )
         self.o_proj = nn.Dense(self.d_model, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype)
         self.q_norm = RMSNorm(dtype=self.dtype)
         self.k_norm = RMSNorm(dtype=self.dtype)
 
     def _project_qkv(self, x: jax.Array, rope: RopeCache) -> tuple[jax.Array, jax.Array, jax.Array]:
-        bsz, seq_len, _ = x.shape
-        q = self.q_norm(self.q_proj(x).reshape(bsz, seq_len, self.num_heads, self.head_dim))
-        k = self.k_norm(self.k_proj(x).reshape(bsz, seq_len, self.num_kv_heads, self.head_dim))
-        v = self.v_proj(x).reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        bsz, seq_len, in_dim = x.shape
+        q_dim = self.num_heads * self.head_dim
+        kv_dim = self.num_kv_heads * self.head_dim
+        w_qkv = jnp.concatenate([self.q_proj(in_dim), self.k_proj(in_dim), self.v_proj(in_dim)], axis=-1)
+        qkv = jnp.matmul(x.astype(self.dtype), w_qkv)
+        q = self.q_norm(qkv[..., :q_dim].reshape(bsz, seq_len, self.num_heads, self.head_dim))
+        k = self.k_norm(qkv[..., q_dim : q_dim + kv_dim].reshape(bsz, seq_len, self.num_kv_heads, self.head_dim))
+        v = qkv[..., q_dim + kv_dim :].reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
         q = apply_precomputed_2d_rope(q, rope)
         k = apply_precomputed_2d_rope(k, rope)
         return q, k, v

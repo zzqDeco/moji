@@ -40,7 +40,7 @@ class RMSNorm(nn.Module):
 
 
 class SwiGLUFFN(nn.Module):
-    """SwiGLU feed-forward block with 16-aligned hidden dimension."""
+    """SwiGLU feed-forward block with fused gate+up projection and 16-aligned hidden dimension."""
 
     dim: int
     mult: float = 2.6667
@@ -49,11 +49,12 @@ class SwiGLUFFN(nn.Module):
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
         hidden = max(16, ((int(round(self.dim * self.mult)) + 15) // 16) * 16)
-        gate = jax.nn.silu(
-            nn.Dense(hidden, use_bias=False, kernel_init=orthogonal(2**0.5), dtype=self.dtype)(x)
-        )
-        up = nn.Dense(hidden, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype)(x)
-        return nn.Dense(self.dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype)(gate * up)
+        in_dim = x.shape[-1]
+        w_gate = LinearWeight(hidden, dtype=self.dtype, kernel_init=orthogonal(2**0.5), name="Dense_0")(in_dim)
+        w_up = LinearWeight(hidden, dtype=self.dtype, kernel_init=orthogonal(1.0), name="Dense_1")(in_dim)
+        gate_up = jnp.matmul(x.astype(self.dtype), jnp.concatenate([w_gate, w_up], axis=-1))
+        gated = jax.nn.silu(gate_up[..., :hidden]) * gate_up[..., hidden:]
+        return nn.Dense(self.dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype, name="Dense_2")(gated)
 
 
 class OneHotEmbed(nn.Module):
@@ -80,6 +81,25 @@ class OneHotEmbed(nn.Module):
         )
         oh = jax.nn.one_hot(inputs, self.num_embeddings, dtype=self.dtype)
         return oh, jnp.asarray(embedding, self.dtype)
+
+
+class LinearWeight(nn.Module):
+    """Checkpoint-compatible `nn.Dense(use_bias=False)` weight holder for fused horizontal GEMMs."""
+
+    features: int
+    dtype: DTypeLike = jnp.float32
+    param_dtype: DTypeLike = jnp.float32
+    kernel_init: Any = orthogonal(1.0)
+
+    @nn.compact
+    def __call__(self, in_features: int) -> jax.Array:
+        kernel = self.param(
+            "kernel",
+            self.kernel_init,
+            (in_features, self.features),
+            self.param_dtype,
+        )
+        return jnp.asarray(kernel, self.dtype)
 
 
 def fused_one_hot_embed(pairs: Sequence[tuple[jax.Array, jax.Array]]) -> jax.Array:

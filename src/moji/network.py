@@ -55,21 +55,43 @@ def make_policy_bias_init(
     return init_fn
 
 
+class _TileConvDenseParams(nn.Module):
+    """Parameter holder matching `TileConv`'s original `Dense_0/{kernel,bias}` PyTree layout."""
+
+    features: int
+    param_dtype: DTypeLike = jnp.float32
+
+    @nn.compact
+    def __call__(self, in_features: int) -> tuple[jax.Array, jax.Array]:
+        kernel = self.param("kernel", orthogonal(2**0.5), (in_features, self.features), self.param_dtype)
+        bias = self.param("bias", nn.initializers.zeros_init(), (self.features,), self.param_dtype)
+        return kernel, bias
+
+
 class TileConv(nn.Module):
-    """Width-3 convolution along the 34 tile types, implemented as a dense projection."""
+    """Width-3 1D convolution along the 34 tile types via native XLA/cuDNN conv (zero 3x im2col expansion)."""
 
     channels: int
     dtype: DTypeLike = jnp.float32
 
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
-        x = jnp.pad(x, ((0, 0), (1, 1), (0, 0)))
-        x = jnp.concatenate([x[:, :-2], x[:, 1:-1], x[:, 2:]], axis=-1)
-        return nn.Dense(self.channels, kernel_init=orthogonal(2**0.5), dtype=self.dtype)(x)
+        x_dt = x.astype(self.dtype)
+        c_in = x_dt.shape[-1]
+        kernel, bias = _TileConvDenseParams(self.channels, name="Dense_0")(3 * c_in)
+        w_conv = kernel.astype(self.dtype).reshape(3, c_in, self.channels)
+        y = jax.lax.conv_general_dilated(
+            x_dt,
+            w_conv,
+            window_strides=(1,),
+            padding=((1, 1),),
+            dimension_numbers=("NHC", "HIO", "NHC"),
+        )
+        return y + bias.astype(self.dtype)
 
 
 class ResBlock(nn.Module):
-    """Pre-norm residual block with mean+max squeeze-and-excitation channel attention."""
+    """Pre-norm residual block with batched mean+max squeeze-and-excitation channel attention."""
 
     channels: int
     dtype: DTypeLike
@@ -83,7 +105,8 @@ class ResBlock(nn.Module):
         dense = partial(nn.Dense, dtype=self.dtype)
         hidden = max(1, self.channels // 16)
         mlp = nn.Sequential([dense(hidden), nn.relu, dense(self.channels)])
-        gate = nn.sigmoid(mlp(y.mean(axis=1)) + mlp(y.max(axis=1)))
+        stats = jnp.stack([y.mean(axis=1), y.max(axis=1)], axis=1)
+        gate = nn.sigmoid(mlp(stats).sum(axis=1))
         return x + y * gate[:, None]
 
 
