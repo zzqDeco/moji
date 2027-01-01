@@ -4,13 +4,22 @@
 
 ---
 
-## 核心设计（破解纯 RL 日麻三大难点）
+## 核心设计（破解纯 RL 日麻难点 & 三架构对比实验）
 
-1. **非对称全知价值网络（Oracle Critic，默认 `critic_mode=oracle`）**
-   - **Actor（策略网络）**：严格只读取合法公开信息与自身手牌，编码为 `(34, 889)` 特征张量（向听数、进张/听牌、副露、有序牌河、宝牌、场况等）。
-   - **Critic（价值网络）**：仅在训练时调用 `env.observe_privileged(state)`，额外输入 **19 个隐藏信息通道**（三家暗牌张数 `12` + 三家暗杠/赤宝牌 `3` + 牌山精确剩余枚数 `4`），总计 `(34, 908)`。大幅降低发牌运气方差，加速策略收敛。
-   - **零泄漏保证**：`extract_public_features` 只显式读取 26 个公开字段，并由单元测试验证篡改暗牌对 Actor 输出零影响。
-   - 如需更小显存/参数量，也可切换为 `critic_mode=shared`（共享骨干网络，结构兼容 Mahjax 官方基线）。
+1. **三种可切换主干架构（统一通过 `arch=...` 切换，方便公平消融对比）**
+   - **`arch=resnet`（Baseline）**：1D 牌型 `TileConv` ResNet（`FusedOracleActorCritic` 共享公牌主干 + 19ch 全知 Oracle 侧支 + `oracle_dropout=0.25`），处理 `(34, 889)` 含静态牌河的牌型张量。
+   - **`arch=seq_transformer`（路线 1：现代 LLM 因果序列 Transformer + KV Cache + 2D 掩码 Prefill PPO）**：
+     - 采用 Pre-RMSNorm + **GQA (Grouped-Query Attention)** + QK-RMSNorm + **2D `(时间步, Mod-4 循环自风)` RoPE** + SwiGLU。
+     - **Rollout 阶段**：每桌维护单份公牌事件流 **KV Cache**，每步仅 $O(1)$ 追加 `0/1` 个新公牌事件，再以 `CompactTileStem` 编码当前行动者手牌/牌效生成 `1` 个私有查询 Token 查询公牌 KV（绝不写入共享缓存）。
+     - **SGD 阶段（`seq_ppo.py`）**：将连续 `seq_chunk_len` 步打包为 `[公牌事件池, 私有决策查询]` 定长块，使用 **2D 公私隔离因果掩码**单次并行 Prefill 前反向，与 KV Cache 增量推理及单步评估保持数学等价（`float32` 误差 `< 1e-4`）。
+   - **`arch=hybrid_deltanet`（路线 2：分块并行 Gated DeltaNet 循环线性 KV + `TileConv` 混合架构）**：
+     - 采用 **Gated DeltaNet** 快权重联想记忆 $S_{t+1} = \alpha_t S_t (I - \beta_t \hat{k}_t \hat{k}_t^\top) + \beta_t v_t \hat{k}_t^\top$，实现 16-token WY 精确分块并行扫描（`gated_deltanet_chunked`）与 $O(1)$ 增量单步递推（`gated_deltanet_recurrent_step`），再用 34 个可学习牌型查询向量从快权重记忆读出每张牌的时序上下文，拼接 `(34, 313)` 紧凑非牌河特征送入 `TileConv` ResNet。
+
+2. **非对称全知价值网络（Fused Oracle Critic，默认 `critic_mode=fused_oracle`）**
+   - **Actor（策略网络）**：严格只读取合法公开信息与自身手牌（ResNet 为 `(34, 889)`，路线 1/2 为 `(34, 313)` + `action_history`）。
+   - **Oracle 侧支**：仅在训练时调用 `env.observe_privileged(state)`，额外编码 **19 个隐藏信息通道**（三家暗牌张数 `12` + 三家赤宝牌 `3` + 牌山精确剩余枚数 `4`），在 SGD 中以 `oracle_dropout=0.25` 整样本随机丢弃，迫使共享公牌主干学会从公开历史推理对手手牌。
+   - **零泄漏保证**：`extract_public_features` 与 `extract_compact_public_features` 只显式读取 26 个公开字段，并由单元测试验证篡改暗牌或同块中其他玩家的私有决策对 Actor 输出零影响。
+   - 同时支持 `critic_mode=shared`（纯公开共享主干）以及 `arch=resnet` 下的历史双塔 `critic_mode=oracle`。
 
 2. **冷启动动作先验偏置 + 两阶段课程学习**
    - 初始化策略输出头偏置：`PASS = +1.5`、`TSUMO/RON = +2.0`、`RIICHI = +0.5`，防止早期随机副露导致“有形无役”死锁。
@@ -47,11 +56,17 @@ uv sync --extra cuda12
 
 ## 快速上手
 
-### 1. 本地冒烟测试（几秒钟跑通训练 → 保存 → 评估闭环）
+### 1. 本地冒烟测试（几秒钟跑通三种架构的训练 → 保存 → 评估闭环）
 
 ```bash
 uv run pytest -v
+# Baseline ResNet
 uv run moji-train preset=smoke num_updates=4
+# 路线 1：KV-Cached Causal Transformer
+uv run moji-train preset=smoke_transformer num_updates=4 checkpoint_dir=checkpoints/smoke_tr
+# 路线 2：Gated DeltaNet + TileConv Hybrid
+uv run moji-train preset=smoke_deltanet num_updates=4 checkpoint_dir=checkpoints/smoke_dn
+
 uv run moji-eval --checkpoint checkpoints/actor_latest.msgpack --opponent rule_based --round-mode single --seeds 4
 ```
 
@@ -59,12 +74,14 @@ uv run moji-eval --checkpoint checkpoints/actor_latest.msgpack --opponent rule_b
 
 提供 `moji-colab` 一键脚本，自动识别 **G4 (RTX PRO 6000 Blackwell 96GB) / A100 / L4 / T4** 并选择对应 preset，依次执行 Stage 1（单局预热）→ Stage 2（半庄顺位）→ 复式麻将终局评估 → 导出 `replay.html`，**并在训练完成或意外报错后自动进入 GPU/内核保活心跳循环**，防止 Colab 闲置回收机器：
 
-| Preset | 目标显卡 | 并行对局 (`num_envs`) | 单轮步数 | 网络规模 (Actor / Oracle Critic) | 精度 |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| `colab_g4` | **G4 / RTX PRO 6000 Blackwell (96GB)** | **16,384** | **4.19M** | **384ch × 12 blocks** | `bfloat16` |
-| `colab_a100` | A100 / H100 (40–80GB) | 4,096 | 1.05M | 256ch × 9 blocks | `bfloat16` |
-| `colab_l4` | L4 (24GB) | 2,048 | 524K | 256ch × 9 blocks | `bfloat16` |
-| `colab_t4` | T4 (16GB) | 1,024 | 131K | 192ch × 6 blocks | `float32` |
+| Preset | 架构 (`arch`) | 并行对局 (`num_envs`) | 单轮步数 | 主干规模 | 精度 |
+| :--- | :--- | :---: | :---: | :--- | :---: |
+| `colab_g4` | **`resnet` (Baseline)** | **8,192** | **2.10M** | **320ch × 10 `TileConv` + 128×2 Oracle** | `bfloat16` |
+| `colab_g4_transformer` | **`seq_transformer` (路线 1)** | **8,192** | **2.10M** | **d=256, 6L, 8Q/2KV GQA + 128×3 Stem, C=64** | `bfloat16` |
+| `colab_g4_deltanet` | **`hybrid_deltanet` (路线 2)** | **8,192** | **2.10M** | **2L×256d (8H) DeltaNet + 288ch×8 `TileConv`** | `bfloat16` |
+| `colab_a100` | `resnet` | 4,096 | 1.05M | 256ch × 9 blocks | `bfloat16` |
+| `colab_l4` | `resnet` | 2,048 | 524K | 256ch × 9 blocks | `bfloat16` |
+| `colab_t4` | `resnet` | 1,024 | 131K | 192ch × 6 blocks | `float32` |
 
 在 Colab G4 上推荐直接使用引导脚本（自动保留 Colab 预装的 Blackwell `sm_120` 兼容 JAX 构建，并开启 XLA 缓存、显存 90% 预分配及 OOM 自动退避）：
 
@@ -146,17 +163,22 @@ uv run moji-ui --checkpoint checkpoints/actor_latest.msgpack --port 8000
 
 ```text
 src/moji/
-├── config.py      # Pydantic 配置、preset 与设备批大小校验
-├── features.py    # 公开 (34, 889) 与全知 Oracle (34, 908) 特征工程
-├── network.py     # 1D 牌型 ResNet + 通道注意力、PolicyNet/ValueNet/SharedActorCritic
-├── checkpoint.py  # 完整 checkpoint / 纯 actor 权重保存加载与跨阶段迁移
-├── ppo.py         # 终局奖励提取 auto-reset、对手池 rollout、分家 GAE、HL-Gauss PPO
-├── train.py       # moji-train CLI 训练主循环
+├── config.py       # Pydantic 配置、三架构对比 preset 与设备批大小校验
+├── features.py     # 公开 (34, 889)、紧凑非牌河 (34, 313)、局头 (6,) 与 Oracle (34, 19) 特征工程
+├── network.py      # 1D 牌型 ResNet + FusedOracleActorCritic + 统一 ModelBundle 工厂
+├── deltanet.py     # 路线 2：16-token WY 分块并行 Gated DeltaNet + 34 牌型 KV 读出混合主干
+├── transformer.py  # 路线 1：GQA + QK-RMSNorm + 2D 循环自风 RoPE + SwiGLU 与 KV Cache / 2D 掩码 Prefill
+├── ppo.py          # 步级 PPO（支持 resnet 与 hybrid_deltanet）、终局奖励提取、对手池、GAE、HL-Gauss
+├── seq_ppo.py      # 路线 1 序列级 PPO：增量 KV-Cached Rollout + 2D 公私掩码分块 Prefill SGD
+├── checkpoint.py   # 三架构完整 checkpoint / 纯 actor 权重保存加载与跨阶段迁移
+├── train.py        # moji-train CLI 训练主循环（按 arch 自动调度 ppo / seq_ppo）
 ├── colab_runner.py # moji-colab CLI 两阶段 Colab 训练与防回收保活守护
-├── evaluate.py    # moji-eval CLI 复式麻将评估与 HTML 复盘导出
-└── ui.py          # moji-ui CLI 浏览器人机对战启动器
+├── evaluate.py     # moji-eval CLI 复式麻将评估与 HTML 复盘导出
+└── ui.py           # moji-ui CLI 浏览器人机对战启动器
 tests/
 ├── test_features_and_network.py
+├── test_deltanet.py
+├── test_transformer.py
 ├── test_ppo_and_eval.py
 └── test_colab_runner.py
 ```

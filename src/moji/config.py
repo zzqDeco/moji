@@ -20,12 +20,27 @@ class TrainConfig(BaseModel, extra="forbid"):
     reward_scale: float = 320.0
 
     # Architecture & Cold-Start Priors
+    arch: Literal["resnet", "hybrid_deltanet", "seq_transformer"] = "resnet"
     critic_mode: Literal["fused_oracle", "oracle", "shared"] = "fused_oracle"
     channels: int = 256
     blocks: int = 9
     oracle_channels: int = 128
     oracle_blocks: int = 2
     oracle_dropout: float = 0.25
+    # Route 2 (hybrid_deltanet): Chunkwise Gated DeltaNet + TileConv Hybrid
+    deltanet_layers: int = 2
+    deltanet_dim: int = 128
+    deltanet_heads: int = 4
+    deltanet_tile_dim: int = 64
+    # Route 1 (seq_transformer): KV-Cached & 2D-Masked Causal Sequence Transformer
+    d_model: int = 256
+    num_layers: int = 6
+    num_heads: int = 8
+    num_kv_heads: int = 2
+    ffn_mult: float = 2.6667
+    stem_channels: int = 128
+    stem_blocks: int = 3
+    seq_chunk_len: int = 64
     num_bins: int = 193
     value_min: float = -3.0
     value_max: float = 3.0
@@ -87,6 +102,55 @@ PRESETS: dict[str, dict[str, Any]] = {
         "round_mode": "single",
         "order_points": [0, 0, 0, 0],
     },
+    "smoke_deltanet": {
+        "arch": "hybrid_deltanet",
+        "num_envs": 8,
+        "num_steps": 16,
+        "minibatch_size": 32,
+        "channels": 32,
+        "blocks": 2,
+        "deltanet_layers": 2,
+        "deltanet_dim": 32,
+        "deltanet_heads": 2,
+        "deltanet_tile_dim": 16,
+        "oracle_channels": 16,
+        "oracle_blocks": 1,
+        "num_updates": 4,
+        "switch_at": 3,
+        "log_interval": 1,
+        "save_interval": 2,
+        "eval_interval": 2,
+        "eval_seeds": 2,
+        "pool_snapshot_interval": 1,
+        "dtype": "float32",
+        "round_mode": "single",
+        "order_points": [0, 0, 0, 0],
+    },
+    "smoke_transformer": {
+        "arch": "seq_transformer",
+        "num_envs": 8,
+        "num_steps": 16,
+        "seq_chunk_len": 8,
+        "minibatch_size": 32,
+        "d_model": 64,
+        "num_layers": 2,
+        "num_heads": 4,
+        "num_kv_heads": 2,
+        "stem_channels": 32,
+        "stem_blocks": 1,
+        "oracle_channels": 16,
+        "oracle_blocks": 1,
+        "num_updates": 4,
+        "switch_at": 3,
+        "log_interval": 1,
+        "save_interval": 2,
+        "eval_interval": 2,
+        "eval_seeds": 2,
+        "pool_snapshot_interval": 1,
+        "dtype": "float32",
+        "round_mode": "single",
+        "order_points": [0, 0, 0, 0],
+    },
     "stage1_single": {
         "round_mode": "single",
         "order_points": [0, 0, 0, 0],
@@ -128,6 +192,57 @@ PRESETS: dict[str, dict[str, Any]] = {
         "dtype": "bfloat16",
         "lr": 2.5e-4,
         "lr_final": 2.5e-5,
+        "num_updates": 4000,
+        "switch_at": 3200,
+        "save_interval": 100,
+        "eval_interval": 100,
+        "eval_seeds": 256,
+    },
+    "colab_g4_deltanet": {
+        "arch": "hybrid_deltanet",
+        "critic_mode": "fused_oracle",
+        "oracle_dropout": 0.25,
+        "round_mode": "half",
+        "num_envs": 8192,
+        "num_steps": 256,
+        "minibatch_size": 4096,
+        "microbatch_size": 2048,
+        "ppo_epochs": 1,
+        "deltanet_layers": 2,
+        "deltanet_dim": 256,
+        "deltanet_heads": 8,
+        "deltanet_tile_dim": 64,
+        "channels": 288,
+        "blocks": 8,
+        "dtype": "bfloat16",
+        "lr": 2.5e-4,
+        "lr_final": 2.5e-5,
+        "num_updates": 4000,
+        "switch_at": 3200,
+        "save_interval": 100,
+        "eval_interval": 100,
+        "eval_seeds": 256,
+    },
+    "colab_g4_transformer": {
+        "arch": "seq_transformer",
+        "critic_mode": "fused_oracle",
+        "oracle_dropout": 0.25,
+        "round_mode": "half",
+        "num_envs": 8192,
+        "num_steps": 256,
+        "seq_chunk_len": 64,
+        "minibatch_size": 4096,
+        "microbatch_size": 2048,
+        "ppo_epochs": 1,
+        "d_model": 256,
+        "num_layers": 6,
+        "num_heads": 8,
+        "num_kv_heads": 2,
+        "stem_channels": 128,
+        "stem_blocks": 3,
+        "dtype": "bfloat16",
+        "lr": 2e-4,
+        "lr_final": 2e-5,
         "num_updates": 4000,
         "switch_at": 3200,
         "save_interval": 100,
@@ -204,6 +319,42 @@ def validate_for_devices(cfg: TrainConfig, num_devices: int) -> None:
         raise ValueError(f"pool_fraction must be in [0, 1], got {cfg.pool_fraction}")
     if not (0.0 <= cfg.oracle_dropout < 1.0):
         raise ValueError(f"oracle_dropout must be in [0, 1), got {cfg.oracle_dropout}")
+    if cfg.arch in ("hybrid_deltanet", "seq_transformer") and cfg.critic_mode == "oracle":
+        raise ValueError(
+            "critic_mode='oracle' (legacy dual-trunk) is only supported for arch='resnet'; "
+            "use 'fused_oracle' or 'shared'"
+        )
+    if cfg.arch == "hybrid_deltanet":
+        if cfg.deltanet_layers < 1:
+            raise ValueError(f"deltanet_layers must be >= 1, got {cfg.deltanet_layers}")
+        if cfg.deltanet_heads < 1 or cfg.deltanet_dim % cfg.deltanet_heads != 0:
+            raise ValueError(
+                f"deltanet_dim ({cfg.deltanet_dim}) must be divisible by deltanet_heads ({cfg.deltanet_heads})"
+            )
+        if (cfg.deltanet_dim // cfg.deltanet_heads) < 8:
+            raise ValueError(
+                f"deltanet head_dim ({cfg.deltanet_dim // cfg.deltanet_heads}) must be >= 8"
+            )
+        if cfg.deltanet_tile_dim < 1:
+            raise ValueError(f"deltanet_tile_dim must be >= 1, got {cfg.deltanet_tile_dim}")
+    if cfg.arch == "seq_transformer":
+        if cfg.num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {cfg.num_layers}")
+        if cfg.num_heads < 1 or cfg.d_model % cfg.num_heads != 0:
+            raise ValueError(f"d_model ({cfg.d_model}) must be divisible by num_heads ({cfg.num_heads})")
+        if cfg.num_kv_heads < 1 or cfg.num_heads % cfg.num_kv_heads != 0:
+            raise ValueError(
+                f"num_heads ({cfg.num_heads}) must be divisible by num_kv_heads ({cfg.num_kv_heads})"
+            )
+        head_dim = cfg.d_model // cfg.num_heads
+        if head_dim % 8 != 0:
+            raise ValueError(f"Transformer head_dim ({head_dim}) must be divisible by 8 for 2D RoPE")
+        if cfg.seq_chunk_len < 1:
+            raise ValueError(f"seq_chunk_len must be >= 1, got {cfg.seq_chunk_len}")
+        if cfg.num_steps % cfg.seq_chunk_len != 0:
+            raise ValueError(
+                f"num_steps ({cfg.num_steps}) must be divisible by seq_chunk_len ({cfg.seq_chunk_len})"
+            )
     if cfg.num_envs % num_devices != 0:
         raise ValueError(f"num_envs ({cfg.num_envs}) must be divisible by num_devices ({num_devices})")
     if cfg.minibatch_size % num_devices != 0:
@@ -215,6 +366,10 @@ def validate_for_devices(cfg: TrainConfig, num_devices: int) -> None:
         raise ValueError(
             f"Per-device rollout size ({envs_per_device} * {cfg.num_steps} = {total_per_device}) "
             f"must be divisible by per-device minibatch_size ({mb_per_device})"
+        )
+    if cfg.arch == "seq_transformer" and mb_per_device % cfg.seq_chunk_len != 0:
+        raise ValueError(
+            f"Per-device minibatch_size ({mb_per_device}) must be divisible by seq_chunk_len ({cfg.seq_chunk_len})"
         )
     if cfg.microbatch_size is not None:
         if cfg.microbatch_size < 1:
@@ -228,6 +383,10 @@ def validate_for_devices(cfg: TrainConfig, num_devices: int) -> None:
             raise ValueError(
                 f"Per-device num_envs ({envs_per_device}) must be divisible by "
                 f"microbatch_size ({cfg.microbatch_size})"
+            )
+        if cfg.arch == "seq_transformer" and cfg.microbatch_size % cfg.seq_chunk_len != 0:
+            raise ValueError(
+                f"microbatch_size ({cfg.microbatch_size}) must be divisible by seq_chunk_len ({cfg.seq_chunk_len})"
             )
 
 
