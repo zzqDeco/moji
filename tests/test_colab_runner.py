@@ -124,3 +124,54 @@ def test_colab_runner_auto_resume_stage2(tmp_path: Path):
     colab_main([*common_args, "--stage2-updates", "2", *overrides])
     assert (save_dir / "stage2" / "ckpt_000002.msgpack").exists()
     assert not (save_dir / "stage2" / "ckpt_000003.msgpack").exists()
+
+
+def test_colab_runner_anytime_pause_and_exact_resume(tmp_path: Path):
+    save_dir = tmp_path / "anytime_pause_run"
+    save_dir.mkdir(parents=True, exist_ok=True)
+    pause_file = save_dir / "PAUSE_TRAINING"
+    pause_file.write_text("pause\n", encoding="utf-8")
+
+    common_args = [
+        "--preset",
+        "smoke",
+        "--save-dir",
+        str(save_dir),
+        "--stage1-updates",
+        "0",
+        "--stage2-updates",
+        "3",
+        "--final-eval-seeds",
+        "0",
+        "--no-keep-alive",
+        "--auto-resume",
+    ]
+    overrides = [
+        "channels=16",
+        "blocks=1",
+        "num_envs=4",
+        "num_steps=8",
+        "minibatch_size=16",
+        "eval_interval=0",
+        "save_interval=100",
+        "rolling_save_interval=0",
+        "pool_fraction=0.0",
+    ]
+
+    # Run 1: PAUSE_TRAINING is set before step 1 ends; must save exact state at step 1 even with save_interval=100.
+    colab_main([*common_args, *overrides])
+    status1 = json.loads((save_dir / "run_status.json").read_text(encoding="utf-8"))
+    assert status1["status"] == "paused"
+    assert status1["resumable_step"] == 1
+    for stem in ("ckpt_latest", "opt_latest", "env_latest", "actor_latest"):
+        assert (save_dir / "stage2" / f"{stem}.msgpack").exists()
+        meta = json.loads((save_dir / "stage2" / f"{stem}.json").read_text(encoding="utf-8"))
+        assert meta["step"] == 1
+
+    # Run 2: remove PAUSE_TRAINING and auto-resume; must resume from step 1 -> step 3 with zero re-run.
+    pause_file.unlink()
+    colab_main([*common_args, *overrides])
+    status2 = json.loads((save_dir / "run_status.json").read_text(encoding="utf-8"))
+    assert status2["status"] == "completed"
+    assert (save_dir / "stage2" / "ckpt_000003.msgpack").exists()
+    assert not (save_dir / "stage2" / "ckpt_000004.msgpack").exists()

@@ -67,7 +67,8 @@ def sync_once(src_dir: Path, dst_dir: Path, seen_mutable: dict[str, tuple[int, i
         if not src_sub.is_dir():
             continue
         dst_sub = dst_dir / sub
-        for src in sorted(src_sub.iterdir()):
+        # Copy ckpt_latest.* last so opt_latest/env_latest/actor_latest are already fsynced on Drive.
+        for src in sorted(src_sub.iterdir(), key=lambda p: (p.name.startswith("ckpt_latest."), p.name)):
             name = src.name
             if not src.is_file() or name.startswith("."):
                 continue

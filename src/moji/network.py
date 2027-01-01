@@ -426,6 +426,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             oracle_channels=cfg.oracle_channels,
             oracle_blocks=cfg.oracle_blocks,
             oracle_dropout=cfg.oracle_dropout,
+            remat=cfg.seq_remat,
             dtype=act_dtype,
             pass_bias=cfg.init_pass_bias,
             win_bias=cfg.init_win_bias,
@@ -497,7 +498,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             action_history: jax.Array,
             round_hdr: jax.Array,
             seat_wind: jax.Array,
-        ) -> tuple[jax.Array, jax.Array]:
+        ) -> tuple[Any, jax.Array]:
             return tr_ac.apply(params, action_history, round_hdr, seat_wind, method=tr_ac.prefill_public_cache)
 
         def encode_decision_inputs(
@@ -509,7 +510,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
 
         def step_cache_with_encoded(
             params: Any,
-            kv_cache: jax.Array,
+            kv_cache: Any,
             cache_len: jax.Array,
             has_new_ev: jax.Array,
             new_ev_act: jax.Array,
@@ -519,7 +520,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             q_tok: jax.Array,
             seat_wind: jax.Array,
             h_oracle: jax.Array,
-        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        ) -> tuple[jax.Array, jax.Array, Any, jax.Array]:
             return tr_ac.apply(
                 params,
                 kv_cache,
@@ -537,7 +538,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
 
         def step_cache_and_query(
             params: Any,
-            kv_cache: jax.Array,
+            kv_cache: Any,
             cache_len: jax.Array,
             has_new_ev: jax.Array,
             new_ev_act: jax.Array,
@@ -547,7 +548,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             tiles: jax.Array,
             seat_wind: jax.Array,
             oracle_extra: jax.Array,
-        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        ) -> tuple[jax.Array, jax.Array, Any, jax.Array]:
             return tr_ac.apply(
                 params,
                 kv_cache,
@@ -569,7 +570,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             action_history: jax.Array,
             round_hdr: jax.Array,
             seat_wind: jax.Array,
-        ) -> tuple[jax.Array, jax.Array]:
+        ) -> tuple[Any, jax.Array]:
             return tr_actor.apply(
                 actor_params, action_history, round_hdr, seat_wind, method=tr_actor.prefill_public_cache
             )
@@ -579,7 +580,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
 
         def step_actor_cache_with_encoded(
             actor_params: Any,
-            kv_cache: jax.Array,
+            kv_cache: Any,
             cache_len: jax.Array,
             has_new_ev: jax.Array,
             new_ev_act: jax.Array,
@@ -588,7 +589,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             round_hdr: jax.Array,
             q_tok: jax.Array,
             seat_wind: jax.Array,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        ) -> tuple[jax.Array, Any, jax.Array]:
             return tr_actor.apply(
                 actor_params,
                 kv_cache,
@@ -605,7 +606,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
 
         def step_actor_cache_and_query(
             actor_params: Any,
-            kv_cache: jax.Array,
+            kv_cache: Any,
             cache_len: jax.Array,
             has_new_ev: jax.Array,
             new_ev_act: jax.Array,
@@ -614,7 +615,7 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
             round_hdr: jax.Array,
             tiles: jax.Array,
             seat_wind: jax.Array,
-        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        ) -> tuple[jax.Array, Any, jax.Array]:
             return tr_actor.apply(
                 actor_params,
                 kv_cache,

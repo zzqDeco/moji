@@ -41,18 +41,8 @@ def _write_bytes_atomic(path: Path, payload: bytes) -> None:
     os.replace(tmp, path)
 
 
-def save_checkpoint(
-    checkpoint_dir: str | Path,
-    step: int,
-    full_params: Any,
-    actor_params: Any,
-    cfg: TrainConfig,
-) -> tuple[Path, Path]:
-    """Save full training params (numbered + rolling latest) and standalone actor weights with JSON metadata."""
-    ckpt_dir = Path(checkpoint_dir)
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-
-    base_meta = {
+def _build_base_meta(step: int, cfg: TrainConfig) -> dict[str, Any]:
+    return {
         "step": int(step),
         "arch": cfg.arch,
         "critic_mode": cfg.critic_mode,
@@ -79,27 +69,40 @@ def save_checkpoint(
         "objective": cfg.objective,
     }
 
+
+def save_checkpoint(
+    checkpoint_dir: str | Path,
+    step: int,
+    full_params: Any,
+    actor_params: Any,
+    cfg: TrainConfig,
+) -> tuple[Path, Path]:
+    """Save full training params (numbered + rolling latest) and standalone actor weights with JSON metadata."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    base_meta = _build_base_meta(step, cfg)
     full_bytes = serialization.to_bytes(jax.device_get(full_params))
     full_meta = {**base_meta, "kind": "full"}
+    actor_bytes = serialization.to_bytes(jax.device_get(actor_params))
+    actor_meta = {**base_meta, "kind": "actor"}
 
     full_path = ckpt_dir / f"ckpt_{step:06d}.msgpack"
     _write_bytes_atomic(full_path, full_bytes)
     _write_meta(full_path, full_meta)
 
-    ckpt_latest_path = ckpt_dir / "ckpt_latest.msgpack"
-    _write_bytes_atomic(ckpt_latest_path, full_bytes)
-    _write_meta(ckpt_latest_path, full_meta)
-
-    actor_bytes = serialization.to_bytes(jax.device_get(actor_params))
-    actor_meta = {**base_meta, "kind": "actor"}
-
     actor_path = ckpt_dir / f"actor_{step:06d}.msgpack"
     _write_bytes_atomic(actor_path, actor_bytes)
     _write_meta(actor_path, actor_meta)
 
-    latest_path = ckpt_dir / "actor_latest.msgpack"
-    _write_bytes_atomic(latest_path, actor_bytes)
-    _write_meta(latest_path, actor_meta)
+    latest_actor_path = ckpt_dir / "actor_latest.msgpack"
+    _write_bytes_atomic(latest_actor_path, actor_bytes)
+    _write_meta(latest_actor_path, actor_meta)
+
+    # Write ckpt_latest last so it acts as the transactional resume marker.
+    ckpt_latest_path = ckpt_dir / "ckpt_latest.msgpack"
+    _write_bytes_atomic(ckpt_latest_path, full_bytes)
+    _write_meta(ckpt_latest_path, full_meta)
 
     return full_path, actor_path
 
@@ -112,6 +115,52 @@ def save_optimizer_state(checkpoint_dir: str | Path, step: int, opt_state: Any) 
     _write_bytes_atomic(opt_path, serialization.to_bytes(jax.device_get(opt_state)))
     _write_meta(opt_path, {"step": int(step), "kind": "optimizer"})
     return opt_path
+
+
+def save_env_state(checkpoint_dir: str | Path, step: int, env_state: Any) -> Path:
+    """Save rolling live environment states (`env_latest.msgpack` + metadata) for zero-loss resume."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    env_path = ckpt_dir / "env_latest.msgpack"
+    _write_bytes_atomic(env_path, serialization.to_bytes(jax.device_get(env_state)))
+    _write_meta(env_path, {"step": int(step), "kind": "env_state"})
+    return env_path
+
+
+def save_rolling_checkpoint(
+    checkpoint_dir: str | Path,
+    step: int,
+    full_params: Any,
+    actor_params: Any,
+    cfg: TrainConfig,
+    *,
+    opt_state: Any | None = None,
+    env_state: Any | None = None,
+) -> Path:
+    """Save transactional rolling resume bundle without adding numbered archive files.
+
+    Writes `opt_latest` -> `env_latest` -> `actor_latest` -> `ckpt_latest` last so
+    `ckpt_latest.json` acts as the atomic commit marker for `step`.
+    """
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    if opt_state is not None:
+        save_optimizer_state(ckpt_dir, step, opt_state)
+    if env_state is not None:
+        save_env_state(ckpt_dir, step, env_state)
+
+    base_meta = _build_base_meta(step, cfg)
+    actor_bytes = serialization.to_bytes(jax.device_get(actor_params))
+    actor_latest_path = ckpt_dir / "actor_latest.msgpack"
+    _write_bytes_atomic(actor_latest_path, actor_bytes)
+    _write_meta(actor_latest_path, {**base_meta, "kind": "actor"})
+
+    full_bytes = serialization.to_bytes(jax.device_get(full_params))
+    ckpt_latest_path = ckpt_dir / "ckpt_latest.msgpack"
+    _write_bytes_atomic(ckpt_latest_path, full_bytes)
+    _write_meta(ckpt_latest_path, {**base_meta, "kind": "full"})
+    return ckpt_latest_path
 
 
 def load_optimizer_state(
@@ -130,6 +179,36 @@ def load_optimizer_state(
         return None
     try:
         return serialization.from_bytes(target_opt_state, opt_path.read_bytes())
+    except Exception:
+        return None
+
+
+def load_env_state(
+    checkpoint_dir_or_file: str | Path,
+    target_env_state: Any,
+    expected_step: int,
+) -> Any | None:
+    """Restore `env_latest.msgpack` if present, matching `expected_step`, and matching leaf shapes/dtypes."""
+    p = Path(checkpoint_dir_or_file)
+    ckpt_dir = p if p.is_dir() else p.parent
+    env_path = ckpt_dir / "env_latest.msgpack"
+    if not env_path.exists():
+        return None
+    meta = read_metadata(env_path)
+    if int(meta.get("step", -1)) != int(expected_step):
+        return None
+    try:
+        restored = serialization.from_bytes(target_env_state, env_path.read_bytes())
+        target_leaves = jax.tree.leaves(target_env_state)
+        restored_leaves = jax.tree.leaves(restored)
+        if len(target_leaves) != len(restored_leaves):
+            return None
+        for tgt, rst in zip(target_leaves, restored_leaves):
+            if getattr(tgt, "shape", None) != getattr(rst, "shape", None) or getattr(
+                tgt, "dtype", None
+            ) != getattr(rst, "dtype", None):
+                return None
+        return restored
     except Exception:
         return None
 

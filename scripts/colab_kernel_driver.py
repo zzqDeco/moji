@@ -65,7 +65,7 @@ def _stop_pid(pid: int) -> None:
                 os.kill(pid, sig)
             except OSError:
                 return
-        deadline = time.monotonic() + (10.0 if sig == signal.SIGTERM else 3.0)
+        deadline = time.monotonic() + (90.0 if sig == signal.SIGTERM else 3.0)
         while time.monotonic() < deadline:
             if not _pid_alive(pid):
                 return
