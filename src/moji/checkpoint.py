@@ -18,6 +18,7 @@ from moji.network import (
     FusedPolicyNet,
     PolicyNet,
     SharedActorCritic,
+    build_models,
     extract_fused_actor_params,
 )
 
@@ -43,11 +44,24 @@ def save_checkpoint(
 
     base_meta = {
         "step": int(step),
+        "arch": cfg.arch,
         "critic_mode": cfg.critic_mode,
         "channels": int(cfg.channels),
         "blocks": int(cfg.blocks),
         "oracle_channels": int(cfg.oracle_channels),
         "oracle_blocks": int(cfg.oracle_blocks),
+        "deltanet_layers": int(cfg.deltanet_layers),
+        "deltanet_dim": int(cfg.deltanet_dim),
+        "deltanet_heads": int(cfg.deltanet_heads),
+        "deltanet_tile_dim": int(cfg.deltanet_tile_dim),
+        "d_model": int(cfg.d_model),
+        "num_layers": int(cfg.num_layers),
+        "num_heads": int(cfg.num_heads),
+        "num_kv_heads": int(cfg.num_kv_heads),
+        "ffn_mult": float(cfg.ffn_mult),
+        "stem_channels": int(cfg.stem_channels),
+        "stem_blocks": int(cfg.stem_blocks),
+        "seq_chunk_len": int(cfg.seq_chunk_len),
         "num_bins": int(cfg.num_bins),
         "env": cfg.env,
         "round_mode": cfg.round_mode,
@@ -114,6 +128,57 @@ def load_actor_inference_fn(
     num_actions = env.num_actions
 
     restored = serialization.msgpack_restore(path.read_bytes())
+    arch = meta.get("arch", "resnet")
+
+    if arch in ("hybrid_deltanet", "seq_transformer"):
+        actor_params = extract_fused_actor_params(restored) if _is_fused_param_tree(restored) else restored
+        cfg_fields: dict[str, Any] = {
+            "arch": arch,
+            "critic_mode": meta.get("critic_mode", "fused_oracle"),
+            "env": resolved_env_id,
+            "dtype": "float32",
+        }
+        for key in (
+            "channels",
+            "blocks",
+            "oracle_channels",
+            "oracle_blocks",
+            "deltanet_layers",
+            "deltanet_dim",
+            "deltanet_heads",
+            "deltanet_tile_dim",
+            "d_model",
+            "num_layers",
+            "num_heads",
+            "num_kv_heads",
+            "ffn_mult",
+            "stem_channels",
+            "stem_blocks",
+            "seq_chunk_len",
+            "num_bins",
+        ):
+            if key in meta:
+                cfg_fields[key] = meta[key]
+        cfg = TrainConfig(**cfg_fields)
+        models = build_models(cfg, num_actions, dtype=jnp.float32)
+
+        # Validate parameter tree eagerly on load against a single dummy env state.
+        dummy_obs = jax.tree.map(lambda x: x[None], env.observe(env.init(jax.random.PRNGKey(0))))
+        _ = models.apply_actor(actor_params, models.extract_actor_input(dummy_obs, jnp.float32))
+
+        def policy_fn(obs_batch: dict[str, Any]) -> jax.Array:
+            actor_in = models.extract_actor_input(obs_batch, jnp.float32)
+            return models.apply_actor(actor_params, actor_in)
+
+        @jax.jit
+        def act_fn(state: Any, key: jax.Array) -> jax.Array:
+            del key
+            obs_b = jax.tree.map(lambda x: x[None], env.observe(state))
+            logits = policy_fn(obs_b)[0]
+            return jnp.argmax(jnp.where(state.legal_action_mask, logits, -jnp.inf)).astype(jnp.int32)
+
+        return policy_fn, act_fn, meta
+
     if isinstance(restored, dict) and "actor" in restored and "critic" in restored:
         actor_params = restored["actor"]
         critic_mode = meta.get("critic_mode", "oracle")
@@ -194,13 +259,13 @@ def load_params_for_resume(resume_path: str | Path, target_params: Any, critic_m
         loaded = serialization.from_bytes(target_params, raw)
         return loaded, start_step, "full_resume"
     except Exception:
-        if critic_mode not in ("oracle", "fused_oracle"):
+        if critic_mode not in ("oracle", "fused_oracle") and not _is_fused_param_tree(target_params):
             raise
 
     restored = serialization.msgpack_restore(raw)
-    if critic_mode == "fused_oracle":
+    if _is_fused_param_tree(target_params):
         if not _is_fused_param_tree(restored):
-            raise ValueError(f"Checkpoint {path} is not compatible with fused_oracle actor transfer")
+            raise ValueError(f"Checkpoint {path} is not compatible with PublicTrunk actor transfer")
         actor_candidate = extract_fused_actor_params(restored)
         target_actor = extract_fused_actor_params(target_params)
         new_actor = serialization.from_bytes(target_actor, serialization.to_bytes(actor_candidate))

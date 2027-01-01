@@ -15,9 +15,9 @@ from flax.training.train_state import TrainState
 from moji.checkpoint import load_params_for_resume, save_checkpoint
 from moji.config import TrainConfig, load_config_from_cli, resolve_dtype, validate_for_devices
 from moji.evaluate import evaluate_policy_inline
-from moji.features import extract_public_features
 from moji.network import build_models
 from moji.ppo import make_train_step
+from moji.seq_ppo import make_seq_train_step
 
 
 def _replicate(tree: Any, num_devices: int) -> Any:
@@ -38,7 +38,7 @@ def train(cfg: TrainConfig) -> None:
 
     print(
         f"moji-train | backend={jax.default_backend()} devices={num_devices} dtype={act_dtype} "
-        f"critic={cfg.critic_mode} env={cfg.env} round_mode={cfg.round_mode} objective={cfg.objective}",
+        f"arch={cfg.arch} critic={cfg.critic_mode} env={cfg.env} round_mode={cfg.round_mode} objective={cfg.objective}",
         flush=True,
     )
     print(cfg.model_dump_json(indent=2), flush=True)
@@ -49,7 +49,10 @@ def train(cfg: TrainConfig) -> None:
     # Float32 inference wrapper used for inline evaluation.
     eval_models = build_models(cfg, env.num_actions, dtype=jnp.float32)
 
-    train_step, num_minibatches, switch_step = make_train_step(env, models, cfg, num_devices)
+    if cfg.arch == "seq_transformer":
+        train_step, num_minibatches, switch_step = make_seq_train_step(env, models, cfg, num_devices)
+    else:
+        train_step, num_minibatches, switch_step = make_train_step(env, models, cfg, num_devices)
 
     key, net_key, env_key = jax.random.split(jax.random.PRNGKey(cfg.seed), 3)
     params = models.init_params(net_key)
@@ -147,8 +150,8 @@ def train(cfg: TrainConfig) -> None:
 
         if should_eval and host_actor is not None:
             def _eval_policy(obs_batch: dict[str, Any], _actor=host_actor) -> jax.Array:
-                x = jax.vmap(extract_public_features)(obs_batch)
-                return eval_models.apply_actor(_actor, x)
+                actor_in = eval_models.extract_actor_input(obs_batch, jnp.float32)
+                return eval_models.apply_actor(_actor, actor_in)
 
             eval_res = evaluate_policy_inline(env, _eval_policy, num_seeds=cfg.eval_seeds, seed=cfg.seed)
             print(eval_res.format_summary(label=f"eval@{update_idx} vs rule_based"), flush=True)

@@ -21,7 +21,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     _, act_fn, meta = load_actor_inference_fn(args.checkpoint, env_id=args.env)
-    step_desc = f"step={meta.get('step', '?')}, critic={meta.get('critic_mode', '?')}"
+    step_desc = f"arch={meta.get('arch', 'resnet')}, step={meta.get('step', '?')}, critic={meta.get('critic_mode', '?')}"
     app = create_app()
     app.state.registry.add_agent(
         name=args.name,

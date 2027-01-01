@@ -13,6 +13,7 @@ from mahjax import Action
 from mahjax.mahjong_4p.constants import DORA_ARRAY
 
 PUBLIC_CHANNELS = 889
+COMPACT_PUBLIC_CHANNELS = 313
 ORACLE_EXTRA_CHANNELS = 19
 ORACLE_CHANNELS = PUBLIC_CHANNELS + ORACLE_EXTRA_CHANNELS
 
@@ -69,14 +70,11 @@ def _index_per_player(mask: jax.Array, player: jax.Array) -> jax.Array:
     return jnp.where(mask, count[jnp.arange(len(mask)), player] - 1, 999)
 
 
-def extract_public_features(obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp.float32) -> jax.Array:
-    """Convert one Mahjax observation into a public (34, 889) tensor in `dtype`.
-
-    Reads only explicitly named public/self observation keys so calling this on
-    `env.observe_privileged(state)` can never leak opponents' concealed hands.
-    """
-    pub = {k: obs[k].astype(jnp.int32) for k in _PUBLIC_KEYS}
-
+def _extract_hand_melds_table(
+    pub: dict[str, jax.Array],
+    dtype: DTypeLike,
+) -> tuple[list[jax.Array], jax.Array, list[jax.Array], tuple[jax.Array, ...]]:
+    """Shared public feature builder returning (hand, melds_flat, table, river_inputs)."""
     # Events of this round, oldest first.
     player, action, tsumogiri = pub["action_history"]
     num_events = (action >= 0).sum()
@@ -87,7 +85,7 @@ def extract_public_features(obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp
     call = (action >= Action.PON) & (action <= Action.CHI_R_RED)
     self_kan = (action >= 37) & (action <= 70)  # closed or added: 37 + tile type
 
-    # My hand and tile-level visibility / efficiency info.
+    # My hand and tile-level visibility / efficiency info (110 channels).
     draw = _one_hot(_tile_type(pub["last_draw"]), 34, dtype=dtype)
     after_call = pub["is_discard_node"] * (pub["last_draw"] < 0)
     wait = pub["discard_can_win"] > 0  # [discard, winning tile]
@@ -156,20 +154,6 @@ def extract_public_features(obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp
         axis=-1,
     ).transpose(2, 0, 1, 3)
 
-    # Rivers: 6 channels for each of 4 players x 24 discards in order (576 channels).
-    event = [
-        discard.astype(dtype),
-        (action >= 34).astype(dtype),
-        (tsumogiri == 1).astype(dtype),
-        jnp.roll(call, -1).astype(dtype),
-        jnp.roll(riichi, 1).astype(dtype),
-        age,
-    ]
-    rivers = jnp.zeros((34, 4, 24, 6), dtype=dtype)
-    rivers = rivers.at[tile, player, _index_per_player(discard, player)].set(
-        jnp.stack(event, axis=1), mode="drop"
-    )
-
     # Table context (43 channels).
     table = [
         _everywhere(jnp.zeros(4, dtype=dtype).at[player].add(riichi.astype(dtype) * age)),
@@ -191,8 +175,68 @@ def extract_public_features(obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp
         _one_hot(_tile_type(pub["target"]), 34, dtype=dtype),
         _everywhere((num_events / 128).astype(dtype)),
     ]
+    river_inputs = (tile, player, action, tsumogiri, discard, call, riichi, age)
+    return hand, melds.reshape(34, -1), table, river_inputs
 
-    return jnp.column_stack(hand + [melds.reshape(34, -1), rivers.reshape(34, -1)] + table).astype(dtype)
+
+def extract_compact_public_features(obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp.float32) -> jax.Array:
+    """Convert one Mahjax observation into a compact (34, 313) non-river public tensor in `dtype`.
+
+    Omits the 576 sparse 3D river scatter planes (replaced by sequential encoders in
+    Route 1 Transformer and Route 2 Gated DeltaNet) while retaining hand/shanten/waits,
+    genbutsu/post-riichi flags, melds, and table context with strict zero leakage.
+    """
+    pub = {k: obs[k].astype(jnp.int32) for k in _PUBLIC_KEYS}
+    hand, melds_flat, table, _ = _extract_hand_melds_table(pub, dtype)
+    return jnp.column_stack(hand + [melds_flat] + table).astype(dtype)
+
+
+def extract_round_header(obs: Mapping[str, jax.Array]) -> jax.Array:
+    """Extract strictly round-invariant table-global header scalars of shape `(6,)` int32.
+
+    Entries: `[round, round_limit, honba, prevalent_wind, dora0_raw_p1, dora0_type_p1]`.
+    All entries are identical across all 4 seats and constant from event 0 to round end.
+    """
+    dora0 = obs["dora_indicators"][0].astype(jnp.int32)
+    dora0_raw_p1 = jnp.clip(dora0 + 1, 0, 37)
+    dora0_type_p1 = jnp.where(dora0 >= 0, DORA_ARRAY[_tile_type(dora0)].astype(jnp.int32) + 1, jnp.int32(0))
+    return jnp.stack(
+        [
+            obs["round"].astype(jnp.int32),
+            obs["round_limit"].astype(jnp.int32),
+            obs["honba"].astype(jnp.int32),
+            obs["prevalent_wind"].astype(jnp.int32),
+            dora0_raw_p1,
+            dora0_type_p1,
+        ]
+    )
+
+
+def extract_public_features(obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp.float32) -> jax.Array:
+    """Convert one Mahjax observation into a public (34, 889) tensor in `dtype`.
+
+    Reads only explicitly named public/self observation keys so calling this on
+    `env.observe_privileged(state)` can never leak opponents' concealed hands.
+    """
+    pub = {k: obs[k].astype(jnp.int32) for k in _PUBLIC_KEYS}
+    hand, melds_flat, table, river_inputs = _extract_hand_melds_table(pub, dtype)
+    tile, player, action, tsumogiri, discard, call, riichi, age = river_inputs
+
+    # Rivers: 6 channels for each of 4 players x 24 discards in order (576 channels).
+    event = [
+        discard.astype(dtype),
+        (action >= 34).astype(dtype),
+        (tsumogiri == 1).astype(dtype),
+        jnp.roll(call, -1).astype(dtype),
+        jnp.roll(riichi, 1).astype(dtype),
+        age,
+    ]
+    rivers = jnp.zeros((34, 4, 24, 6), dtype=dtype)
+    rivers = rivers.at[tile, player, _index_per_player(discard, player)].set(
+        jnp.stack(event, axis=1), mode="drop"
+    )
+
+    return jnp.column_stack(hand + [melds_flat, rivers.reshape(34, -1)] + table).astype(dtype)
 
 
 def extract_oracle_extra(priv_obs: Mapping[str, jax.Array], dtype: DTypeLike = jnp.float32) -> jax.Array:

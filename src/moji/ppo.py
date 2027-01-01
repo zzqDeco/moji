@@ -10,11 +10,6 @@ import jax.numpy as jnp
 from flax.training.train_state import TrainState
 
 from moji.config import TrainConfig, resolve_dtype
-from moji.features import (
-    append_oracle_channels,
-    extract_oracle_extra,
-    extract_public_features,
-)
 from moji.network import ModelBundle
 
 
@@ -181,15 +176,8 @@ def make_train_step(
     def observe_fn(state: Any) -> dict[str, jax.Array]:
         return env.observe_privileged(state) if uses_privileged else env.observe(state)
 
-    def _extract_pair(obs_batch: dict[str, jax.Array]) -> tuple[jax.Array, jax.Array]:
-        pub_x = jax.vmap(lambda o: extract_public_features(o, dtype=feat_dtype))(obs_batch)
-        if is_fused_oracle:
-            critic_x = jax.vmap(lambda o: extract_oracle_extra(o, dtype=feat_dtype))(obs_batch)
-        elif is_legacy_oracle:
-            critic_x = jax.vmap(lambda px, o: append_oracle_channels(px, o, dtype=feat_dtype))(pub_x, obs_batch)
-        else:
-            critic_x = pub_x
-        return pub_x, critic_x
+    def _extract_pair(obs_batch: dict[str, jax.Array]) -> tuple[Any, Any]:
+        return models.extract_train_inputs(obs_batch, feat_dtype)
 
     def ent_coef_at(step: jax.Array) -> jax.Array:
         return jnp.where(step < switch_step, cfg.ent_coef, cfg.ent_coef_final)
@@ -232,7 +220,7 @@ def make_train_step(
 
                 def _run_opp(_: Any) -> jax.Array:
                     obs_pool = jax.tree.map(lambda x: x[pure_envs:], obs)
-                    pub_pool = jax.vmap(lambda o: extract_public_features(o, dtype=feat_dtype))(obs_pool)
+                    pub_pool = models.extract_actor_input(obs_pool, feat_dtype)
                     opp_logits = models.apply_actor(opp_actor_params, pub_pool)
                     opp_log_probs = log_policy(opp_logits, state.legal_action_mask[pure_envs:])
                     opp_action = jax.random.categorical(opp_key, opp_log_probs)
