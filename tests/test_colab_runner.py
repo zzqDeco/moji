@@ -88,3 +88,39 @@ def test_keep_alive_stops_on_sentinel(tmp_path: Path):
 
     ticks = keep_alive_loop(save_dir, status_label="completed", interval_sec=0.01, max_ticks=10)
     assert ticks == 0
+
+
+def test_colab_runner_auto_resume_stage2(tmp_path: Path):
+    save_dir = tmp_path / "autoresume_run"
+    common_args = [
+        "--preset",
+        "smoke",
+        "--save-dir",
+        str(save_dir),
+        "--stage1-updates",
+        "1",
+        "--final-eval-seeds",
+        "0",
+        "--no-keep-alive",
+        "--auto-resume",
+    ]
+    overrides = [
+        "channels=16",
+        "blocks=1",
+        "num_envs=4",
+        "num_steps=8",
+        "minibatch_size=16",
+        "eval_interval=0",
+        "save_interval=1",
+        "pool_fraction=0.0",
+    ]
+
+    # First run: Stage 1 (1 update) + Stage 2 up to step 1 (simulating preemption before target=2).
+    colab_main([*common_args, "--stage2-updates", "1", *overrides])
+    assert (save_dir / "stage2" / "ckpt_000001.msgpack").exists()
+    assert not (save_dir / "stage2" / "ckpt_000002.msgpack").exists()
+
+    # Second run with target=2: must skip Stage 1 and resume Stage 2 from step 1 -> step 2 (not step 3).
+    colab_main([*common_args, "--stage2-updates", "2", *overrides])
+    assert (save_dir / "stage2" / "ckpt_000002.msgpack").exists()
+    assert not (save_dir / "stage2" / "ckpt_000003.msgpack").exists()

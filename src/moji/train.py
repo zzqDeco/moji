@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import random
 import time
+from pathlib import Path
 from typing import Any, Sequence
 
 import jax
 import jax.numpy as jnp
 import mahjax
 import optax
+from flax import serialization
 from flax.training.train_state import TrainState
 
-from moji.checkpoint import load_params_for_resume, save_checkpoint
+from moji.checkpoint import (
+    list_actor_snapshots,
+    load_optimizer_state,
+    load_params_for_resume,
+    save_checkpoint,
+    save_optimizer_state,
+)
 from moji.config import TrainConfig, load_config_from_cli, resolve_dtype, validate_for_devices
 from moji.evaluate import evaluate_policy_inline
 from moji.network import build_models
@@ -57,9 +65,14 @@ def train(cfg: TrainConfig) -> None:
     key, net_key, env_key = jax.random.split(jax.random.PRNGKey(cfg.seed), 3)
     params = models.init_params(net_key)
     start_update = 0
+    resume_mode = "fresh"
     if cfg.resume_from:
         params, start_update, resume_mode = load_params_for_resume(cfg.resume_from, params, cfg.critic_mode)
         print(f"Loaded {cfg.resume_from} ({resume_mode}, start_update={start_update})", flush=True)
+
+    if cfg.num_updates <= 0:
+        print(f"num_updates={cfg.num_updates} <= 0; skipping training loop.", flush=True)
+        return
 
     def lr_schedule(step: jax.Array) -> jax.Array:
         return jnp.where(step < switch_step, cfg.lr, cfg.lr_final)
@@ -68,6 +81,18 @@ def train(cfg: TrainConfig) -> None:
         optax.adamw(lr_schedule, eps=1e-5),
     )
     train_state = TrainState.create(apply_fn=models.apply_both, params=params, tx=optimizer)
+    if cfg.resume_from and resume_mode == "full_resume" and start_update > 0:
+        resumed_opt_step = start_update * num_minibatches * cfg.ppo_epochs
+        restored_opt = load_optimizer_state(cfg.resume_from, train_state.opt_state, start_update)
+        train_state = train_state.replace(
+            step=jnp.int32(resumed_opt_step),
+            opt_state=restored_opt if restored_opt is not None else train_state.opt_state,
+        )
+        print(
+            f"Aligned train_state.step={resumed_opt_step} "
+            f"(opt_state={'restored' if restored_opt is not None else 'fresh'})",
+            flush=True,
+        )
     train_state = _replicate(train_state, num_devices)
 
     env_state = jax.pmap(jax.vmap(env.init))(jax.random.split(env_key, (num_devices, envs_per_device)))
@@ -76,6 +101,22 @@ def train(cfg: TrainConfig) -> None:
     py_rng = random.Random(cfg.seed)
     opponent_pool: list[Any] = []
     initial_actor_host = jax.device_get(models.extract_actor_params(params))
+    if cfg.pool_fraction > 0.0 and cfg.resume_from and resume_mode == "full_resume" and start_update > 0:
+        snap_by_step: dict[int, Path] = {}
+        for snap_dir in (Path(cfg.resume_from).parent, Path(cfg.checkpoint_dir)):
+            for step_num, snap_path in list_actor_snapshots(snap_dir, max_step=start_update):
+                snap_by_step[step_num] = snap_path
+        for _, snap_path in sorted(snap_by_step.items())[-cfg.pool_size :]:
+            try:
+                loaded_actor = serialization.from_bytes(initial_actor_host, snap_path.read_bytes())
+                opponent_pool.append(jax.device_get(loaded_actor))
+            except Exception:
+                continue
+        if opponent_pool:
+            print(
+                f"Restored {len(opponent_pool)}/{cfg.pool_size} historical opponent pool snapshots",
+                flush=True,
+            )
     opp_actor_replicated = _replicate(initial_actor_host, num_devices)
 
     steps_per_update = cfg.num_envs * cfg.num_steps
@@ -158,6 +199,7 @@ def train(cfg: TrainConfig) -> None:
 
         if should_save and host_params is not None and host_actor is not None:
             full_path, actor_path = save_checkpoint(cfg.checkpoint_dir, update_idx, host_params, host_actor, cfg)
+            save_optimizer_state(cfg.checkpoint_dir, update_idx, _unreplicate(train_state.opt_state))
             print(f"Saved checkpoint: {full_path} (actor: {actor_path})", flush=True)
 
 

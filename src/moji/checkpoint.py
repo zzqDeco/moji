@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 from pathlib import Path
 from typing import Any, Callable
 
@@ -28,7 +30,15 @@ def _meta_path(path: Path) -> Path:
 
 
 def _write_meta(path: Path, meta: dict[str, Any]) -> None:
-    _meta_path(path).write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp = _meta_path(path).with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, _meta_path(path))
+
+
+def _write_bytes_atomic(path: Path, payload: bytes) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(payload)
+    os.replace(tmp, path)
 
 
 def save_checkpoint(
@@ -38,7 +48,7 @@ def save_checkpoint(
     actor_params: Any,
     cfg: TrainConfig,
 ) -> tuple[Path, Path]:
-    """Save full training params and standalone actor weights with JSON metadata."""
+    """Save full training params (numbered + rolling latest) and standalone actor weights with JSON metadata."""
     ckpt_dir = Path(checkpoint_dir)
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -69,22 +79,106 @@ def save_checkpoint(
         "objective": cfg.objective,
     }
 
+    full_bytes = serialization.to_bytes(jax.device_get(full_params))
+    full_meta = {**base_meta, "kind": "full"}
+
     full_path = ckpt_dir / f"ckpt_{step:06d}.msgpack"
-    full_path.write_bytes(serialization.to_bytes(jax.device_get(full_params)))
-    _write_meta(full_path, {**base_meta, "kind": "full"})
+    _write_bytes_atomic(full_path, full_bytes)
+    _write_meta(full_path, full_meta)
+
+    ckpt_latest_path = ckpt_dir / "ckpt_latest.msgpack"
+    _write_bytes_atomic(ckpt_latest_path, full_bytes)
+    _write_meta(ckpt_latest_path, full_meta)
 
     actor_bytes = serialization.to_bytes(jax.device_get(actor_params))
     actor_meta = {**base_meta, "kind": "actor"}
 
     actor_path = ckpt_dir / f"actor_{step:06d}.msgpack"
-    actor_path.write_bytes(actor_bytes)
+    _write_bytes_atomic(actor_path, actor_bytes)
     _write_meta(actor_path, actor_meta)
 
     latest_path = ckpt_dir / "actor_latest.msgpack"
-    latest_path.write_bytes(actor_bytes)
+    _write_bytes_atomic(latest_path, actor_bytes)
     _write_meta(latest_path, actor_meta)
 
     return full_path, actor_path
+
+
+def save_optimizer_state(checkpoint_dir: str | Path, step: int, opt_state: Any) -> Path:
+    """Save rolling optimizer state (`opt_latest.msgpack` + metadata) for seamless preemption resume."""
+    ckpt_dir = Path(checkpoint_dir)
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    opt_path = ckpt_dir / "opt_latest.msgpack"
+    _write_bytes_atomic(opt_path, serialization.to_bytes(jax.device_get(opt_state)))
+    _write_meta(opt_path, {"step": int(step), "kind": "optimizer"})
+    return opt_path
+
+
+def load_optimizer_state(
+    checkpoint_dir_or_file: str | Path,
+    target_opt_state: Any,
+    expected_step: int,
+) -> Any | None:
+    """Restore `opt_latest.msgpack` if present in `checkpoint_dir_or_file` and matching `expected_step`."""
+    p = Path(checkpoint_dir_or_file)
+    ckpt_dir = p if p.is_dir() else p.parent
+    opt_path = ckpt_dir / "opt_latest.msgpack"
+    if not opt_path.exists():
+        return None
+    meta = read_metadata(opt_path)
+    if int(meta.get("step", -1)) != int(expected_step):
+        return None
+    try:
+        return serialization.from_bytes(target_opt_state, opt_path.read_bytes())
+    except Exception:
+        return None
+
+
+_NUM_CKPT_RE = re.compile(r"^ckpt_(\d+)\.msgpack$")
+_NUM_ACTOR_RE = re.compile(r"^actor_(\d+)\.msgpack$")
+
+
+def find_latest_full_checkpoint(checkpoint_dir: str | Path) -> tuple[Path, int] | None:
+    """Return `(path, step)` for the highest-step valid full checkpoint in `checkpoint_dir`."""
+    ckpt_dir = Path(checkpoint_dir)
+    if not ckpt_dir.is_dir():
+        return None
+    best: tuple[int, Path] | None = None
+    for path in ckpt_dir.glob("ckpt_*.msgpack"):
+        if path.stat().st_size <= 0:
+            continue
+        meta = read_metadata(path)
+        m = _NUM_CKPT_RE.match(path.name)
+        if "step" in meta:
+            step = int(meta["step"])
+        elif m is not None:
+            step = int(m.group(1))
+        else:
+            continue
+        # Prefer numbered checkpoint on equal step over rolling ckpt_latest.msgpack.
+        if best is None or step > best[0] or (step == best[0] and m is not None):
+            best = (step, path)
+    if best is None:
+        return None
+    return best[1], best[0]
+
+
+def list_actor_snapshots(checkpoint_dir: str | Path, max_step: int | None = None) -> list[tuple[int, Path]]:
+    """Return numbered `actor_XXXXXX.msgpack` snapshots sorted ascending by step."""
+    ckpt_dir = Path(checkpoint_dir)
+    if not ckpt_dir.is_dir():
+        return []
+    found: list[tuple[int, Path]] = []
+    for path in ckpt_dir.glob("actor_*.msgpack"):
+        m = _NUM_ACTOR_RE.match(path.name)
+        if m is None or path.stat().st_size <= 0:
+            continue
+        step = int(m.group(1))
+        if max_step is not None and step > max_step:
+            continue
+        found.append((step, path))
+    found.sort(key=lambda item: item[0])
+    return found
 
 
 def read_metadata(checkpoint_path: str | Path) -> dict[str, Any]:

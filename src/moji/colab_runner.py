@@ -22,6 +22,7 @@ import jax.numpy as jnp  # noqa: E402
 import mahjax  # noqa: E402
 from omegaconf import OmegaConf  # noqa: E402
 
+from moji.checkpoint import find_latest_full_checkpoint  # noqa: E402
 from moji.config import PRESETS, TrainConfig, build_config  # noqa: E402
 from moji.evaluate import evaluate_duplicate, export_html_replay, load_agent  # noqa: E402
 from moji.train import train  # noqa: E402
@@ -224,6 +225,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Duplicate wall seeds for final eval vs rule_based (total games = 4 * seeds).",
     )
     parser.add_argument(
+        "--auto-resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Automatically resume from the latest full checkpoint found under save-dir/stage2 or stage1.",
+    )
+    parser.add_argument(
         "--keep-alive",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -282,24 +289,62 @@ def main(argv: Sequence[str] | None = None) -> None:
         stage1_dir = save_dir / "stage1"
         stage2_dir = save_dir / "stage2"
         resume_from: str | None = overrides.pop("resume_from", None)
+        s2_resumed_step: int | None = None
+
+        if args.auto_resume and resume_from is None:
+            s2_found = find_latest_full_checkpoint(stage2_dir)
+            if s2_found is not None:
+                s2_ckpt_path, s2_resumed_step = s2_found
+                resume_from = str(s2_ckpt_path)
+                print(
+                    f"[moji-colab] Auto-resume detected Stage 2 checkpoint {s2_ckpt_path} "
+                    f"(step={s2_resumed_step}); skipping Stage 1.",
+                    flush=True,
+                )
 
         if args.stage1_updates > 0 and resume_from is None:
-            s1_overrides = {
-                **overrides,
-                "round_mode": "single",
-                "order_points": [0, 0, 0, 0],
-                "num_updates": args.stage1_updates,
-                "switch_at": max(1, int(args.stage1_updates * 0.8)),
-                "save_interval": min(int(overrides.get("save_interval", 200)), args.stage1_updates),
-                "checkpoint_dir": str(stage1_dir),
-            }
-            s1_cfg = build_config(preset=preset, overrides=s1_overrides)
-            print(f"[moji-colab] Starting Stage 1 (single-round warmup, {args.stage1_updates} updates)", flush=True)
-            _train_with_oom_backoff(s1_cfg)
+            s1_done_step = 0
+            s1_resume: str | None = None
+            if args.auto_resume:
+                s1_found = find_latest_full_checkpoint(stage1_dir)
+                if s1_found is not None:
+                    s1_ckpt_path, s1_done_step = s1_found
+                    s1_resume = str(s1_ckpt_path)
+                    print(
+                        f"[moji-colab] Auto-resume detected Stage 1 checkpoint {s1_ckpt_path} "
+                        f"(step={s1_done_step}).",
+                        flush=True,
+                    )
+            s1_remaining = max(0, args.stage1_updates - s1_done_step)
+            if s1_remaining > 0:
+                s1_overrides = {
+                    **overrides,
+                    "round_mode": "single",
+                    "order_points": [0, 0, 0, 0],
+                    "num_updates": s1_remaining,
+                    "switch_at": max(1, int(args.stage1_updates * 0.8)),
+                    "save_interval": min(int(overrides.get("save_interval", 200)), s1_remaining),
+                    "checkpoint_dir": str(stage1_dir),
+                }
+                if s1_resume is not None:
+                    s1_overrides["resume_from"] = s1_resume
+                s1_cfg = build_config(preset=preset, overrides=s1_overrides)
+                print(
+                    f"[moji-colab] Starting Stage 1 (single-round warmup, {s1_remaining} remaining updates "
+                    f"from step {s1_done_step}/{args.stage1_updates})",
+                    flush=True,
+                )
+                _train_with_oom_backoff(s1_cfg)
             resume_from = str(stage1_dir / "actor_latest.msgpack")
 
         s2_overrides = dict(overrides)
-        if args.stage2_updates is not None:
+        base_s2_cfg = build_config(preset=preset, overrides=overrides)
+        target_s2_updates = args.stage2_updates if args.stage2_updates is not None else base_s2_cfg.num_updates
+        if s2_resumed_step is not None:
+            s2_remaining = max(0, target_s2_updates - s2_resumed_step)
+            s2_overrides["num_updates"] = s2_remaining
+            s2_overrides["switch_at"] = max(1, int(target_s2_updates * 0.8))
+        elif args.stage2_updates is not None:
             s2_overrides["num_updates"] = args.stage2_updates
             s2_overrides["switch_at"] = max(1, int(args.stage2_updates * 0.8))
         s2_overrides.setdefault("round_mode", "half")
@@ -307,12 +352,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         if resume_from is not None:
             s2_overrides["resume_from"] = resume_from
         s2_cfg = build_config(preset=preset, overrides=s2_overrides)
-        print(
-            f"[moji-colab] Starting Stage 2 (round_mode={s2_cfg.round_mode}, {s2_cfg.num_updates} updates, "
-            f"resume_from={s2_cfg.resume_from})",
-            flush=True,
-        )
-        s2_cfg = _train_with_oom_backoff(s2_cfg)
+        if s2_cfg.num_updates > 0:
+            print(
+                f"[moji-colab] Starting Stage 2 (round_mode={s2_cfg.round_mode}, {s2_cfg.num_updates} updates, "
+                f"resume_from={s2_cfg.resume_from})",
+                flush=True,
+            )
+            s2_cfg = _train_with_oom_backoff(s2_cfg)
+        else:
+            print(
+                f"[moji-colab] Stage 2 already reached target {target_s2_updates} updates "
+                f"(step={s2_resumed_step}); proceeding to final evaluation.",
+                flush=True,
+            )
 
         final_ckpt = stage2_dir / "actor_latest.msgpack"
         eval_payload: dict[str, Any] = {}

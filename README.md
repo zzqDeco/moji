@@ -106,6 +106,10 @@ moji-colab \
 ```
 
 - 保活期间每隔 `--keep-alive-interval`（默认 `45s`）执行一次极轻量的 JAX GPU 矩阵脉冲，原子更新 `save_dir/heartbeat.json` 并向 Jupyter 输出心跳日志。
+- **断线防丢档与自动续训（`--auto-resume` 默认开启）**：
+  - 每次 `save_interval` 原子保存完整模型权重（`ckpt_XXXXXX.msgpack` + `ckpt_latest.msgpack`）、优化器状态（`opt_latest.msgpack`）及历史对手池快照（`actor_XXXXXX.msgpack`）。
+  - 续训时 `moji-colab --auto-resume` 自动检测 `save_dir/stage2` 最新完整 Checkpoint，跳过已完成阶段并精确对齐 `train_state.step`、`opt_state`、学习率/熵切换节点（`switch_at`）以及历史对手池（`opponent_pool`）。
+  - 本地可并行运行 `scripts/sync_colab_gdrive.py --daemon --interval 180` 自动将 Colab 上的全部完整 Checkpoint 与日志增量同步到本地和 Google Drive（`My Drive/moji/runs/<run_name>/`）；机器异常回收后可执行 `scripts/recover_from_gdrive.py --run-name <run_name> --upload-to-colab` 一键恢复。
 - 若想安全退出保活循环，只需执行 `touch /content/drive/MyDrive/moji/runs/exp1/STOP_KEEP_ALIVE` 或手动中断 Cell。
 
 ### 3. 普通远程 GPU 服务器训练
