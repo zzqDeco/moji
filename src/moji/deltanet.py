@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Mapping
+from typing import Any, Mapping, Sequence
 
 import flax.linen as nn
 import jax
@@ -40,7 +40,7 @@ class RMSNorm(nn.Module):
 
 
 class SwiGLUFFN(nn.Module):
-    """SwiGLU feed-forward block with 16-aligned hidden dimension."""
+    """SwiGLU feed-forward block with fused gate+up projection and 16-aligned hidden dimension."""
 
     dim: int
     mult: float = 2.6667
@@ -49,11 +49,64 @@ class SwiGLUFFN(nn.Module):
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
         hidden = max(16, ((int(round(self.dim * self.mult)) + 15) // 16) * 16)
-        gate = jax.nn.silu(
-            nn.Dense(hidden, use_bias=False, kernel_init=orthogonal(2**0.5), dtype=self.dtype)(x)
+        in_dim = x.shape[-1]
+        w_gate = LinearWeight(hidden, dtype=self.dtype, kernel_init=orthogonal(2**0.5), name="Dense_0")(in_dim)
+        w_up = LinearWeight(hidden, dtype=self.dtype, kernel_init=orthogonal(1.0), name="Dense_1")(in_dim)
+        gate_up = jnp.matmul(x.astype(self.dtype), jnp.concatenate([w_gate, w_up], axis=-1))
+        gated = jax.nn.silu(gate_up[..., :hidden]) * gate_up[..., hidden:]
+        return nn.Dense(self.dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype, name="Dense_2")(gated)
+
+
+class OneHotEmbed(nn.Module):
+    """Checkpoint-compatible `nn.Embed` drop-in returning `(one_hot, weight)` for fused Tensor Core GEMM.
+
+    Preserves the exact Flax parameter path (`<name>/embedding`), shape `(num_embeddings, features)`,
+    `param_dtype` (`float32`), and default initializer (`nn.linear.default_embed_init`) of `nn.Embed`,
+    while avoiding backward `scatter-add` (`atomicAdd`) contention on small embedding tables.
+    """
+
+    num_embeddings: int
+    features: int
+    dtype: DTypeLike = jnp.float32
+    param_dtype: DTypeLike = jnp.float32
+    embedding_init: Any = nn.linear.default_embed_init
+
+    @nn.compact
+    def __call__(self, inputs: jax.Array) -> tuple[jax.Array, jax.Array]:
+        embedding = self.param(
+            "embedding",
+            self.embedding_init,
+            (self.num_embeddings, self.features),
+            self.param_dtype,
         )
-        up = nn.Dense(hidden, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype)(x)
-        return nn.Dense(self.dim, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype)(gate * up)
+        oh = jax.nn.one_hot(inputs, self.num_embeddings, dtype=self.dtype)
+        return oh, jnp.asarray(embedding, self.dtype)
+
+
+class LinearWeight(nn.Module):
+    """Checkpoint-compatible `nn.Dense(use_bias=False)` weight holder for fused horizontal GEMMs."""
+
+    features: int
+    dtype: DTypeLike = jnp.float32
+    param_dtype: DTypeLike = jnp.float32
+    kernel_init: Any = orthogonal(1.0)
+
+    @nn.compact
+    def __call__(self, in_features: int) -> jax.Array:
+        kernel = self.param(
+            "kernel",
+            self.kernel_init,
+            (in_features, self.features),
+            self.param_dtype,
+        )
+        return jnp.asarray(kernel, self.dtype)
+
+
+def fused_one_hot_embed(pairs: Sequence[tuple[jax.Array, jax.Array]]) -> jax.Array:
+    """Compute `sum_i (oh_i @ w_i)` as one concatenated Tensor Core GEMM (zero scatter-add atomics)."""
+    x_cat = jnp.concatenate([oh for oh, _ in pairs], axis=-1)
+    w_cat = jnp.concatenate([w for _, w in pairs], axis=0)
+    return jnp.matmul(x_cat, w_cat)
 
 
 def gated_deltanet_recurrent_step(
@@ -367,13 +420,15 @@ class ActionHistoryEmbedder(nn.Module):
         )
         is_red_idx = ((act >= 34) & (act <= 36)).astype(jnp.int32)
 
-        h = (
-            nn.Embed(88, self.dim, dtype=self.dtype, name="act_embed")(act_idx)
-            + nn.Embed(35, self.dim, dtype=self.dtype, name="tile_embed")(tile_idx)
-            + nn.Embed(5, self.dim, dtype=self.dtype, name="player_embed")(player_idx)
-            + nn.Embed(3, self.dim, dtype=self.dtype, name="tsumo_embed")(tsumo_idx)
-            + nn.Embed(MAX_ROUND_EVENTS, self.dim, dtype=self.dtype, name="pos_embed")(idx)
-            + nn.Embed(2, self.dim, dtype=self.dtype, name="red_embed")(is_red_idx)
+        h = fused_one_hot_embed(
+            [
+                OneHotEmbed(88, self.dim, dtype=self.dtype, name="act_embed")(act_idx),
+                OneHotEmbed(35, self.dim, dtype=self.dtype, name="tile_embed")(tile_idx),
+                OneHotEmbed(5, self.dim, dtype=self.dtype, name="player_embed")(player_idx),
+                OneHotEmbed(3, self.dim, dtype=self.dtype, name="tsumo_embed")(tsumo_idx),
+                OneHotEmbed(MAX_ROUND_EVENTS, self.dim, dtype=self.dtype, name="pos_embed")(idx),
+                OneHotEmbed(2, self.dim, dtype=self.dtype, name="red_embed")(is_red_idx),
+            ]
         )
         h = RMSNorm(dtype=self.dtype, name="in_norm")(h)
         h = jnp.where(valid[:, :, None], h, jnp.zeros((), dtype=self.dtype))

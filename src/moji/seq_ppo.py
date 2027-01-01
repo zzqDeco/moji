@@ -52,8 +52,10 @@ def make_seq_train_step(
     num_minibatches = (envs_per_device * cfg.num_steps) // mb_per_device
     micro_size = min(cfg.microbatch_size, mb_per_device) if cfg.microbatch_size is not None else mb_per_device
     num_micro = mb_per_device // micro_size
-    rollout_chunk = min(micro_size, envs_per_device)
-    num_r_chunks = envs_per_device // rollout_chunk
+    prefill_chunk = min(micro_size, envs_per_device)
+    num_prefill_chunks = envs_per_device // prefill_chunk
+    encode_chunk = envs_per_device if envs_per_device <= 8192 else micro_size
+    num_encode_chunks = envs_per_device // encode_chunk
 
     chunk_len = cfg.seq_chunk_len
     num_t_chunks = cfg.num_steps // chunk_len
@@ -117,9 +119,9 @@ def make_seq_train_step(
             wind_c = obs_c["seat_wind"].astype(jnp.int32)
             return seq_handles.prefill_cache(params, obs_c["action_history"], hdr_c, wind_c)
 
-        if num_r_chunks > 1:
+        if num_prefill_chunks > 1:
             state_chunks = jax.tree.map(
-                lambda x: x.reshape(num_r_chunks, rollout_chunk, *x.shape[1:]),
+                lambda x: x.reshape(num_prefill_chunks, prefill_chunk, *x.shape[1:]),
                 env_state,
             )
             kv_chunks, clen_chunks = jax.lax.map(_prefill_learner_chunk, state_chunks)
@@ -137,7 +139,7 @@ def make_seq_train_step(
                 return seq_handles.prefill_actor_cache(opp_actor_params, obs_p["action_history"], hdr_p, wind_p)
 
             def _zero_opp(_: Any) -> tuple[Any, jax.Array]:
-                z_kv = jnp.zeros((num_pool_envs, MAX_CACHE_EVENTS, cfg.num_kv_heads, head_dim), dtype=feat_dtype)
+                z_kv = jnp.zeros((num_pool_envs, cfg.num_kv_heads, MAX_CACHE_EVENTS, head_dim), dtype=feat_dtype)
                 return tuple((z_kv, z_kv) for _ in range(cfg.num_layers)), jnp.zeros((num_pool_envs,), dtype=jnp.int32)
 
             init_opp_kv, init_opp_clen = jax.lax.cond(use_opp, _prefill_opp, _zero_opp, operand=None)
@@ -163,11 +165,11 @@ def make_seq_train_step(
             cur_honba = state.round_state.honba.astype(jnp.int32)
             is_new_round = prev_done | (cur_round != prev_round) | (cur_honba != prev_honba)
 
-            # Chunk ONLY the 34-tile spatial stem & Oracle encoder (no KV cache inside lax.map)
-            # so XLA aliases the outer-scan `kv_cache` carry 100% in-place across all 256 steps.
-            if num_r_chunks > 1:
+            # Run the lightweight 34-tile forward stem & Oracle encoder full-batch (up to 8192 envs)
+            # without lax.map or PyTree reshapes, keeping outer-scan `kv_cache` 100% in-place.
+            if num_encode_chunks > 1:
                 state_chunks = jax.tree.map(
-                    lambda x: x.reshape(num_r_chunks, rollout_chunk, *x.shape[1:]),
+                    lambda x: x.reshape(num_encode_chunks, encode_chunk, *x.shape[1:]),
                     state,
                 )
                 obs_chunks, q_tok_chunks, h_ora_chunks, hdr_chunks, wind_chunks = jax.lax.map(
