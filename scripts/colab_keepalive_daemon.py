@@ -37,6 +37,8 @@ TOKEN_REFRESH_MARGIN = timedelta(minutes=20)
 SYNC_EVERY_TICKS = 6
 WS_LEASE_SEC = int(os.environ.get("MOJI_DRIVER_LEASE_SEC", "1500"))
 WS_IDLE_WATCHDOG_SEC = float(os.environ.get("MOJI_WS_IDLE_WATCHDOG_SEC", "150"))
+PASSIVE_KEEPALIVE = os.environ.get("MOJI_PASSIVE_KEEPALIVE", "0").strip().lower() in ("1", "true", "yes")
+PASSIVE_WS_INTERVAL_SEC = float(os.environ.get("MOJI_PASSIVE_WS_INTERVAL", "180"))
 
 IMMUTABLE_RE = re.compile(r"^(ckpt|actor)_\d+\.(msgpack|json)$")
 TOP_LEVEL_FILES = {
@@ -373,6 +375,64 @@ def websocket_supervisor_loop() -> None:
         time.sleep(3.0)
 
 
+def passive_websocket_keepalive_loop(stop_event: threading.Event) -> None:
+    """Non-intrusive keep-alive while the user is using the VM: never interrupts busy kernels or uses GPU."""
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    while not stop_event.is_set() and not _should_stop():
+        try:
+            status_proc = subprocess.run(
+                ["colab", "status", "-s", SESSION_NAME],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if status_proc.returncode != 0:
+                print(
+                    f"[keepalive-passive {_utc_now()}] colab status failed (rc={status_proc.returncode}); "
+                    "retrying on next tick...",
+                    flush=True,
+                )
+            else:
+                sess = state.get_session(SESSION_NAME)
+                exec_state = "unknown"
+                if sess.kernel_id:
+                    headers = {
+                        "X-Colab-Runtime-Proxy-Token": sess.token,
+                        "X-Colab-Client-Agent": "colab-cli",
+                    }
+                    k_url = urljoin(sess.url.rstrip("/") + "/", f"api/kernels/{sess.kernel_id}")
+                    r = state.client.session.get(k_url, headers=headers, timeout=10)
+                    if r.status_code == 200:
+                        exec_state = str(r.json().get("execution_state", "unknown"))
+                if exec_state != "idle":
+                    print(
+                        f"[keepalive-passive {_utc_now()}] Kernel state={exec_state} (user active); "
+                        "skipping WS pulse without interrupting.",
+                        flush=True,
+                    )
+                else:
+                    pulse = subprocess.run(
+                        ["colab", "exec", "-s", SESSION_NAME, "--timeout", "30"],
+                        input="import time; print(f'[keepalive-passive-ws] ok ts={int(time.time())}')\n",
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=40,
+                        check=False,
+                    )
+                    out = (pulse.stdout or "").strip() or (pulse.stderr or "").strip()
+                    print(
+                        f"[keepalive-passive {_utc_now()}] rc={pulse.returncode} {out}",
+                        flush=True,
+                    )
+        except Exception as exc:
+            print(f"[keepalive-passive {_utc_now()}] error={exc!r}", flush=True)
+        stop_event.wait(PASSIVE_WS_INTERVAL_SEC)
+
+
 def main() -> None:
     if ENABLE_LOCAL_SYNC:
         LOCAL_DIR.mkdir(parents=True, exist_ok=True)
@@ -380,7 +440,16 @@ def main() -> None:
     http_thread = threading.Thread(target=http_keepalive_loop, args=(stop_event,), daemon=True)
     http_thread.start()
     try:
-        websocket_supervisor_loop()
+        if PASSIVE_KEEPALIVE:
+            print(
+                f"[keepalive {_utc_now()}] Running in PASSIVE mode "
+                f"(HTTP={HTTP_PING_INTERVAL_SEC:.0f}s, idle-only WS={PASSIVE_WS_INTERVAL_SEC:.0f}s; "
+                "never interrupts busy kernels or allocates GPU VRAM).",
+                flush=True,
+            )
+            passive_websocket_keepalive_loop(stop_event)
+        else:
+            websocket_supervisor_loop()
     except KeyboardInterrupt:
         print(f"\n[keepalive {_utc_now()}] Interrupted by user; shutting down supervisor.", flush=True)
     finally:
