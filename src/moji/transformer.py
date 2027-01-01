@@ -106,6 +106,10 @@ class PackedRoundSequence(NamedTuple):
 
 
 MAX_PREFIX_EVENTS = 128  # Legal 4p Riichi rounds never exceed ~99 events; packs C=64 into exact S=256.
+MAX_CACHE_EVENTS = 128  # Matches MAX_PREFIX_EVENTS; power-of-2 aligned for coalesced KV-cache rollout.
+
+LayerKV = tuple[jax.Array, jax.Array]
+KVCache = tuple[LayerKV, ...]
 
 
 def packed_seq_lengths(chunk_len: int) -> tuple[int, int]:
@@ -418,6 +422,52 @@ class GQAAttention2DRoPE(nn.Module):
         ).astype(self.dtype)
         return self.o_proj(ctx.reshape(bsz, 1, self.d_model))
 
+    def fused_event_and_query_step(
+        self,
+        x_pair: jax.Array,
+        tau_pair: jax.Array,
+        wind_pair: jax.Array,
+        k_cache: jax.Array,
+        v_cache: jax.Array,
+        cache_len: jax.Array,
+        new_cache_len: jax.Array,
+        has_new: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Single-pass fused `[public_event, private_query]` step reading `(k_cache, v_cache)` once."""
+        bsz = x_pair.shape[0]
+        q_pair, k_pair, v_pair = self._project_qkv(x_pair, tau_pair, wind_pair)
+        b_idx = jnp.arange(bsz, dtype=jnp.int32)
+        write_idx = jnp.minimum(cache_len, MAX_CACHE_EVENTS - 1)
+
+        write_k = jnp.where(has_new[:, None, None], k_pair[:, 0].astype(k_cache.dtype), k_cache[b_idx, write_idx])
+        write_v = jnp.where(has_new[:, None, None], v_pair[:, 0].astype(v_cache.dtype), v_cache[b_idx, write_idx])
+        new_k = k_cache.at[b_idx, write_idx].set(write_k)
+        new_v = v_cache.at[b_idx, write_idx].set(write_v)
+
+        q_grp = q_pair.reshape(bsz, 2, self.num_kv_heads, self.num_groups, self.head_dim)
+        scale = jnp.float32(self.head_dim**-0.5)
+
+        scores_cache = jnp.einsum("bqgjd,bkgd->bgjqk", q_grp, new_k, preferred_element_type=jnp.float32) * scale
+        idx = jnp.arange(MAX_CACHE_EVENTS, dtype=jnp.int32)[None, :]
+        mask_ev = idx <= write_idx[:, None]
+        mask_q = idx < new_cache_len[:, None]
+        mask_both = jnp.stack([mask_ev, mask_q], axis=1)[:, None, None, :, :]
+        scores_cache = jnp.where(mask_both, scores_cache, jnp.float32(-1e9))
+
+        k_q = k_pair[:, 1:2]
+        v_q = v_pair[:, 1:2]
+        score_q_self = jnp.einsum("bqgjd,bkgd->bgjqk", q_grp[:, 1:2], k_q, preferred_element_type=jnp.float32) * scale
+        col_self = jnp.concatenate([jnp.full_like(score_q_self, jnp.float32(-1e9)), score_q_self], axis=3)
+
+        weights_all = jax.nn.softmax(jnp.concatenate([scores_cache, col_self], axis=-1), axis=-1)
+        w_cache = weights_all[..., :MAX_CACHE_EVENTS].astype(self.dtype)
+        w_self_q = weights_all[:, :, :, 1:2, MAX_CACHE_EVENTS:].astype(self.dtype)
+
+        ctx_both = jnp.einsum("bgjqk,bkgd->bqgjd", w_cache, new_v, preferred_element_type=jnp.float32)
+        ctx_q_self = jnp.einsum("bgjqk,bkgd->bqgjd", w_self_q, v_q, preferred_element_type=jnp.float32)
+        ctx_both = ctx_both.at[:, 1:2].add(ctx_q_self).astype(self.dtype)
+        return self.o_proj(ctx_both.reshape(bsz, 2, self.d_model)), new_k, new_v
+
 
 class CausalTransformerBlock(nn.Module):
     """Pre-RMSNorm Transformer block with GQA + 2D RoPE + SwiGLU FFN."""
@@ -484,6 +534,24 @@ class CausalTransformerBlock(nn.Module):
         x_q = x_q + self.ffn(self.ffn_norm(x_q))
         return x_q
 
+    def fused_event_and_query_step(
+        self,
+        x_pair: jax.Array,
+        tau_pair: jax.Array,
+        wind_pair: jax.Array,
+        k_cache: jax.Array,
+        v_cache: jax.Array,
+        cache_len: jax.Array,
+        new_cache_len: jax.Array,
+        has_new: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        attn_out, new_k, new_v = self.attn.fused_event_and_query_step(
+            self.attn_norm(x_pair), tau_pair, wind_pair, k_cache, v_cache, cache_len, new_cache_len, has_new
+        )
+        x_pair = x_pair + attn_out
+        x_pair = x_pair + self.ffn(self.ffn_norm(x_pair))
+        return x_pair, new_k, new_v
+
 
 class SeqTransformerTrunk(nn.Module):
     """Shared public Causal Transformer trunk with KV-cache, packed-chunk, and single-obs paths."""
@@ -495,6 +563,7 @@ class SeqTransformerTrunk(nn.Module):
     ffn_mult: float = 2.6667
     stem_channels: int = 128
     stem_blocks: int = 3
+    remat: bool = False
     dtype: DTypeLike = jnp.bfloat16
 
     def setup(self) -> None:
@@ -523,18 +592,17 @@ class SeqTransformerTrunk(nn.Module):
         tau: jax.Array,
         wind: jax.Array,
         attn_mask: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, KVCache]:
         """Run all layers on `(B, S, d_model)` and return `(h_out, kv_cache)`.
 
-        `kv_cache` has batch-first shape `(B, num_layers, 2, S, num_kv_heads, head_dim)`.
+        `kv_cache` is a layer-first tuple of `(k_l, v_l)` pairs, each `(B, S, num_kv_heads, head_dim)`.
         """
         x = tokens.astype(self.dtype)
-        layer_kvs: list[jax.Array] = []
+        layer_kvs: list[LayerKV] = []
         for blk in self.blocks:
             x, k, v = blk.forward_masked(x, tau, wind, attn_mask)
-            layer_kvs.append(jnp.stack([k, v], axis=1))  # (B, 2, S, H_kv, D)
-        kv_cache = jnp.stack(layer_kvs, axis=1)  # (B, num_layers, 2, S, H_kv, D)
-        return x, kv_cache
+            layer_kvs.append((k, v))
+        return x, tuple(layer_kvs)
 
     def forward_sequence_only(
         self,
@@ -564,23 +632,24 @@ class SeqTransformerTrunk(nn.Module):
         action_history: jax.Array,
         round_hdr: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Prefill `(B, num_layers, 2, 200, num_kv_heads, head_dim)` public KV cache from `obs`."""
+    ) -> tuple[KVCache, jax.Array]:
+        """Prefill layer-tuple `MAX_CACHE_EVENTS` public KV cache from `obs`."""
         bsz = action_history.shape[0]
         seat_wind_i32 = seat_wind.astype(jnp.int32)
-        ev_act = action_history[:, 1, :].astype(jnp.int32)
-        ev_tsumo = action_history[:, 2, :].astype(jnp.int32)
-        ev_wind = jnp.mod(action_history[:, 0, :].astype(jnp.int32) + seat_wind_i32[:, None], 4)
-        round_step = (ev_act >= 0).sum(axis=-1).astype(jnp.int32)
+        ah = action_history[:, :, :MAX_CACHE_EVENTS]
+        ev_act = ah[:, 1, :].astype(jnp.int32)
+        ev_tsumo = ah[:, 2, :].astype(jnp.int32)
+        ev_wind = jnp.mod(ah[:, 0, :].astype(jnp.int32) + seat_wind_i32[:, None], 4)
+        round_step = jnp.minimum((action_history[:, 1, :] >= 0).sum(axis=-1).astype(jnp.int32), MAX_CACHE_EVENTS)
 
-        hdr_b = jnp.broadcast_to(round_hdr[:, None, :], (bsz, MAX_ROUND_EVENTS, 6))
+        hdr_b = jnp.broadcast_to(round_hdr[:, None, :], (bsz, MAX_CACHE_EVENTS, 6))
         ev_toks = self.event_embedder(ev_act, ev_wind, ev_tsumo, hdr_b)
-        idx = jnp.arange(MAX_ROUND_EVENTS, dtype=jnp.int32)
-        ev_tau = jnp.broadcast_to(idx[None, :], (bsz, MAX_ROUND_EVENTS))
+        idx = jnp.arange(MAX_CACHE_EVENTS, dtype=jnp.int32)
+        ev_tau = jnp.broadcast_to(idx[None, :], (bsz, MAX_CACHE_EVENTS))
 
-        valid = idx[None, :] < round_step[:, None]  # (B, 200)
-        causal = idx[None, :, None] >= idx[None, None, :]  # (1, 200, 200)
-        diag = jnp.eye(MAX_ROUND_EVENTS, dtype=jnp.bool_)[None, :, :]
+        valid = idx[None, :] < round_step[:, None]  # (B, MAX_CACHE_EVENTS)
+        causal = idx[None, :, None] >= idx[None, None, :]  # (1, MAX_CACHE_EVENTS, MAX_CACHE_EVENTS)
+        diag = jnp.eye(MAX_CACHE_EVENTS, dtype=jnp.bool_)[None, :, :]
         attn_mask = ((valid[:, :, None] & valid[:, None, :] & causal) | diag)[:, None, :, :]
 
         _, kv_cache = self.forward_sequence(ev_toks, ev_tau, ev_wind, attn_mask)
@@ -588,7 +657,7 @@ class SeqTransformerTrunk(nn.Module):
 
     def step_cache_with_query_token(
         self,
-        kv_cache: jax.Array,
+        kv_cache: KVCache,
         cache_len: jax.Array,
         has_new_ev: jax.Array,
         new_ev_act: jax.Array,
@@ -597,8 +666,8 @@ class SeqTransformerTrunk(nn.Module):
         round_hdr: jax.Array,
         q_tok: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """O(1) in-place append 0/1 public event + O(1) query using pre-encoded `q_tok (B, d_model)`."""
+    ) -> tuple[jax.Array, KVCache, jax.Array]:
+        """Single-pass fused O(1) public event append + O(1) private query using pre-encoded `q_tok`."""
         has_new_b = has_new_ev.astype(jnp.bool_)
         ev_tok = self.event_embedder(
             new_ev_act[:, None],
@@ -606,33 +675,32 @@ class SeqTransformerTrunk(nn.Module):
             new_ev_tsumo[:, None],
             round_hdr[:, None, :],
         )  # (B, 1, d_model)
-        tau_ev = jnp.minimum(cache_len, MAX_ROUND_EVENTS - 1)[:, None]
+        tau_ev = jnp.minimum(cache_len, MAX_CACHE_EVENTS - 1)[:, None]
         wind_ev = new_ev_wind[:, None].astype(jnp.int32)
+        new_cache_len = jnp.minimum(cache_len + has_new_b.astype(jnp.int32), MAX_CACHE_EVENTS)
 
-        x_ev = ev_tok
-        new_layer_kvs: list[jax.Array] = []
-        for l_idx, blk in enumerate(self.blocks):
-            k_c = kv_cache[:, l_idx, 0]
-            v_c = kv_cache[:, l_idx, 1]
-            x_ev, new_k, new_v = blk.append_event_step(x_ev, tau_ev, wind_ev, k_c, v_c, cache_len, has_new_b)
-            new_layer_kvs.append(jnp.stack([new_k, new_v], axis=1))
-        new_kv_cache = jnp.stack(new_layer_kvs, axis=1)
-        new_cache_len = jnp.minimum(cache_len + has_new_b.astype(jnp.int32), MAX_ROUND_EVENTS)
-
-        # Query 1 private decision token against updated public KV cache (cache is NEVER mutated).
-        x_q = q_tok[:, None, :].astype(self.dtype)  # (B, 1, d_model)
+        x_q = q_tok[:, None, :].astype(self.dtype)
         tau_q = new_cache_len[:, None]
         wind_q = seat_wind[:, None].astype(jnp.int32)
+
+        x_pair = jnp.concatenate([ev_tok.astype(self.dtype), x_q], axis=1)  # (B, 2, d_model)
+        tau_pair = jnp.concatenate([tau_ev, tau_q], axis=1)
+        wind_pair = jnp.concatenate([wind_ev, wind_q], axis=1)
+
+        new_layer_kvs: list[LayerKV] = []
         for l_idx, blk in enumerate(self.blocks):
-            x_q = blk.query_decision_step(
-                x_q, tau_q, wind_q, new_kv_cache[:, l_idx, 0], new_kv_cache[:, l_idx, 1], new_cache_len
+            k_c, v_c = kv_cache[l_idx]
+            x_pair, new_k, new_v = blk.fused_event_and_query_step(
+                x_pair, tau_pair, wind_pair, k_c, v_c, cache_len, new_cache_len, has_new_b
             )
-        h_pub = self.final_norm(x_q[:, 0, :]).astype(jnp.float32)
-        return h_pub, new_kv_cache, new_cache_len
+            new_layer_kvs.append((new_k, new_v))
+
+        h_pub = self.final_norm(x_pair[:, 1, :]).astype(jnp.float32)
+        return h_pub, tuple(new_layer_kvs), new_cache_len
 
     def step_cache_and_query(
         self,
-        kv_cache: jax.Array,
+        kv_cache: KVCache,
         cache_len: jax.Array,
         has_new_ev: jax.Array,
         new_ev_act: jax.Array,
@@ -641,7 +709,7 @@ class SeqTransformerTrunk(nn.Module):
         round_hdr: jax.Array,
         tiles: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, KVCache, jax.Array]:
         """O(1) append 0/1 public event into `kv_cache`, then O(1) query 1 private decision token."""
         q_tok = self.encode_query_token(tiles)
         return self.step_cache_with_query_token(
@@ -668,44 +736,47 @@ class SeqTransformerTrunk(nn.Module):
         else:
             tokens = jnp.concatenate([ev_toks, q_toks], axis=1)
 
-        h_all = self.forward_sequence_only(tokens, packed.all_tau, packed.all_wind, packed.attn_mask, remat=True)
+        h_all = self.forward_sequence_only(
+            tokens, packed.all_tau, packed.all_wind, packed.attn_mask, remat=self.remat
+        )
         return self.final_norm(h_all[:, num_events : num_events + chunk_len, :]).astype(jnp.float32)
 
     def __call__(self, actor_in: Mapping[str, jax.Array]) -> jax.Array:
-        """Stateless single-observation forward (`[200 public events, 1 query]`, S=201)."""
+        """Stateless single-observation forward (`[128 public events, 1 query]`, S=129)."""
         tiles = actor_in["tiles"]  # (B, 34, 313)
         action_history = actor_in["action_history"]  # (B, 3, 200)
         round_hdr = actor_in["round_header"]  # (B, 6)
         seat_wind = actor_in["seat_wind"].astype(jnp.int32)  # (B,)
         bsz = tiles.shape[0]
 
-        ev_act = action_history[:, 1, :].astype(jnp.int32)
-        ev_tsumo = action_history[:, 2, :].astype(jnp.int32)
-        ev_wind = jnp.mod(action_history[:, 0, :].astype(jnp.int32) + seat_wind[:, None], 4)
-        round_step = (ev_act >= 0).sum(axis=-1).astype(jnp.int32)
+        ah = action_history[:, :, :MAX_CACHE_EVENTS]
+        ev_act = ah[:, 1, :].astype(jnp.int32)
+        ev_tsumo = ah[:, 2, :].astype(jnp.int32)
+        ev_wind = jnp.mod(ah[:, 0, :].astype(jnp.int32) + seat_wind[:, None], 4)
+        round_step = jnp.minimum((action_history[:, 1, :] >= 0).sum(axis=-1).astype(jnp.int32), MAX_CACHE_EVENTS)
 
-        hdr_b = jnp.broadcast_to(round_hdr[:, None, :], (bsz, MAX_ROUND_EVENTS, 6))
+        hdr_b = jnp.broadcast_to(round_hdr[:, None, :], (bsz, MAX_CACHE_EVENTS, 6))
         ev_toks = self.event_embedder(ev_act, ev_wind, ev_tsumo, hdr_b)
         q_tok = self.tile_stem(tiles)[:, None, :]
-        tokens = jnp.concatenate([ev_toks, q_tok], axis=1)  # (B, 201, d_model)
+        tokens = jnp.concatenate([ev_toks, q_tok], axis=1)  # (B, 129, d_model)
 
-        idx = jnp.arange(MAX_ROUND_EVENTS, dtype=jnp.int32)
-        ev_tau = jnp.broadcast_to(idx[None, :], (bsz, MAX_ROUND_EVENTS))
+        idx = jnp.arange(MAX_CACHE_EVENTS, dtype=jnp.int32)
+        ev_tau = jnp.broadcast_to(idx[None, :], (bsz, MAX_CACHE_EVENTS))
         all_tau = jnp.concatenate([ev_tau, round_step[:, None]], axis=1)
         all_wind = jnp.concatenate([ev_wind, seat_wind[:, None]], axis=1)
 
-        valid = idx[None, :] < round_step[:, None]  # (B, 200)
-        causal = idx[None, :, None] >= idx[None, None, :]  # (1, 200, 200)
-        diag_ev = jnp.eye(MAX_ROUND_EVENTS, dtype=jnp.bool_)[None, :, :]
-        ev_to_ev = (valid[:, :, None] & valid[:, None, :] & causal) | diag_ev  # (B, 200, 200)
+        valid = idx[None, :] < round_step[:, None]  # (B, 128)
+        causal = idx[None, :, None] >= idx[None, None, :]  # (1, 128, 128)
+        diag_ev = jnp.eye(MAX_CACHE_EVENTS, dtype=jnp.bool_)[None, :, :]
+        ev_to_ev = (valid[:, :, None] & valid[:, None, :] & causal) | diag_ev  # (B, 128, 128)
 
-        seq_len = MAX_ROUND_EVENTS + 1
+        seq_len = MAX_CACHE_EVENTS + 1
         mask = jnp.broadcast_to(jnp.eye(seq_len, dtype=jnp.bool_)[None, :, :], (bsz, seq_len, seq_len))
-        mask = mask.at[:, :MAX_ROUND_EVENTS, :MAX_ROUND_EVENTS].set(ev_to_ev)
-        mask = mask.at[:, MAX_ROUND_EVENTS, :MAX_ROUND_EVENTS].set(valid)
+        mask = mask.at[:, :MAX_CACHE_EVENTS, :MAX_CACHE_EVENTS].set(ev_to_ev)
+        mask = mask.at[:, MAX_CACHE_EVENTS, :MAX_CACHE_EVENTS].set(valid)
 
-        h_all, _ = self.forward_sequence(tokens, all_tau, all_wind, mask[:, None, :, :])
-        return self.final_norm(h_all[:, MAX_ROUND_EVENTS, :]).astype(jnp.float32)
+        h_all = self.forward_sequence_only(tokens, all_tau, all_wind, mask[:, None, :, :], remat=False)
+        return self.final_norm(h_all[:, MAX_CACHE_EVENTS, :]).astype(jnp.float32)
 
 
 class SeqTransformerPolicyNet(nn.Module):
@@ -755,12 +826,12 @@ class SeqTransformerPolicyNet(nn.Module):
         action_history: jax.Array,
         round_hdr: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[KVCache, jax.Array]:
         return self.PublicTrunk.prefill_public_cache(action_history, round_hdr, seat_wind)
 
     def step_cache_with_encoded(
         self,
-        kv_cache: jax.Array,
+        kv_cache: KVCache,
         cache_len: jax.Array,
         has_new_ev: jax.Array,
         new_ev_act: jax.Array,
@@ -769,7 +840,7 @@ class SeqTransformerPolicyNet(nn.Module):
         round_hdr: jax.Array,
         q_tok: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, KVCache, jax.Array]:
         h_pub, new_kv_cache, new_cache_len = self.PublicTrunk.step_cache_with_query_token(
             kv_cache, cache_len, has_new_ev, new_ev_act, new_ev_wind, new_ev_tsumo, round_hdr, q_tok, seat_wind
         )
@@ -777,7 +848,7 @@ class SeqTransformerPolicyNet(nn.Module):
 
     def step_cache_and_query(
         self,
-        kv_cache: jax.Array,
+        kv_cache: KVCache,
         cache_len: jax.Array,
         has_new_ev: jax.Array,
         new_ev_act: jax.Array,
@@ -786,7 +857,7 @@ class SeqTransformerPolicyNet(nn.Module):
         round_hdr: jax.Array,
         tiles: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, KVCache, jax.Array]:
         h_pub, new_kv_cache, new_cache_len = self.PublicTrunk.step_cache_and_query(
             kv_cache, cache_len, has_new_ev, new_ev_act, new_ev_wind, new_ev_tsumo, round_hdr, tiles, seat_wind
         )
@@ -812,6 +883,7 @@ class SeqTransformerActorCritic(nn.Module):
     oracle_channels: int = 128
     oracle_blocks: int = 2
     oracle_dropout: float = 0.25
+    remat: bool = False
     dtype: DTypeLike = jnp.bfloat16
     pass_bias: float = 0.0
     win_bias: float = 0.0
@@ -826,6 +898,7 @@ class SeqTransformerActorCritic(nn.Module):
             ffn_mult=self.ffn_mult,
             stem_channels=self.stem_channels,
             stem_blocks=self.stem_blocks,
+            remat=self.remat,
             dtype=self.dtype,
         )
         self.PolicyDense_0 = nn.Dense(512, kernel_init=orthogonal(2**0.5))
@@ -898,12 +971,12 @@ class SeqTransformerActorCritic(nn.Module):
         action_history: jax.Array,
         round_hdr: jax.Array,
         seat_wind: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
+    ) -> tuple[KVCache, jax.Array]:
         return self.PublicTrunk.prefill_public_cache(action_history, round_hdr, seat_wind)
 
     def step_cache_with_encoded(
         self,
-        kv_cache: jax.Array,
+        kv_cache: KVCache,
         cache_len: jax.Array,
         has_new_ev: jax.Array,
         new_ev_act: jax.Array,
@@ -913,7 +986,7 @@ class SeqTransformerActorCritic(nn.Module):
         q_tok: jax.Array,
         seat_wind: jax.Array,
         h_oracle: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, KVCache, jax.Array]:
         h_pub, new_kv_cache, new_cache_len = self.PublicTrunk.step_cache_with_query_token(
             kv_cache, cache_len, has_new_ev, new_ev_act, new_ev_wind, new_ev_tsumo, round_hdr, q_tok, seat_wind
         )
@@ -922,7 +995,7 @@ class SeqTransformerActorCritic(nn.Module):
 
     def step_cache_and_query(
         self,
-        kv_cache: jax.Array,
+        kv_cache: KVCache,
         cache_len: jax.Array,
         has_new_ev: jax.Array,
         new_ev_act: jax.Array,
@@ -933,7 +1006,7 @@ class SeqTransformerActorCritic(nn.Module):
         seat_wind: jax.Array,
         oracle_extra: jax.Array,
         deterministic: bool = True,
-    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    ) -> tuple[jax.Array, jax.Array, KVCache, jax.Array]:
         h_pub, new_kv_cache, new_cache_len = self.PublicTrunk.step_cache_and_query(
             kv_cache, cache_len, has_new_ev, new_ev_act, new_ev_wind, new_ev_tsumo, round_hdr, tiles, seat_wind
         )

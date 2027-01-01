@@ -41,6 +41,7 @@ class TrainConfig(BaseModel, extra="forbid"):
     stem_channels: int = 128
     stem_blocks: int = 3
     seq_chunk_len: int = 64
+    seq_remat: bool = False
     num_bins: int = 193
     value_min: float = -3.0
     value_max: float = 3.0
@@ -78,6 +79,7 @@ class TrainConfig(BaseModel, extra="forbid"):
     resume_from: str | None = None
     log_interval: int = 10
     save_interval: int = 500
+    rolling_save_interval: int = 10
     eval_interval: int = 200
     eval_seeds: int = 128
 
@@ -95,6 +97,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "switch_at": 3,
         "log_interval": 1,
         "save_interval": 2,
+        "rolling_save_interval": 0,
         "eval_interval": 2,
         "eval_seeds": 2,
         "pool_snapshot_interval": 1,
@@ -119,6 +122,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "switch_at": 3,
         "log_interval": 1,
         "save_interval": 2,
+        "rolling_save_interval": 0,
         "eval_interval": 2,
         "eval_seeds": 2,
         "pool_snapshot_interval": 1,
@@ -144,6 +148,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "switch_at": 3,
         "log_interval": 1,
         "save_interval": 2,
+        "rolling_save_interval": 0,
         "eval_interval": 2,
         "eval_seeds": 2,
         "pool_snapshot_interval": 1,
@@ -231,8 +236,9 @@ PRESETS: dict[str, dict[str, Any]] = {
         "num_envs": 8192,
         "num_steps": 256,
         "seq_chunk_len": 64,
+        "seq_remat": False,
         "minibatch_size": 4096,
-        "microbatch_size": 2048,
+        "microbatch_size": 4096,
         "ppo_epochs": 1,
         "d_model": 256,
         "num_layers": 6,
@@ -246,6 +252,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "num_updates": 4000,
         "switch_at": 3200,
         "save_interval": 100,
+        "rolling_save_interval": 10,
         "eval_interval": 100,
         "eval_seeds": 256,
     },
@@ -319,6 +326,8 @@ def validate_for_devices(cfg: TrainConfig, num_devices: int) -> None:
         raise ValueError(f"pool_fraction must be in [0, 1], got {cfg.pool_fraction}")
     if not (0.0 <= cfg.oracle_dropout < 1.0):
         raise ValueError(f"oracle_dropout must be in [0, 1), got {cfg.oracle_dropout}")
+    if cfg.rolling_save_interval < 0:
+        raise ValueError(f"rolling_save_interval must be >= 0, got {cfg.rolling_save_interval}")
     if cfg.arch in ("hybrid_deltanet", "seq_transformer") and cfg.critic_mode == "oracle":
         raise ValueError(
             "critic_mode='oracle' (legacy dual-trunk) is only supported for arch='resnet'; "

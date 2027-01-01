@@ -142,3 +142,42 @@ def test_smoke_train_shared_placement_and_resume_transfer(tmp_path: Path):
     state = env.init(jax.random.PRNGKey(5))
     action = int(act_fn(state, jax.random.PRNGKey(6)))
     assert bool(state.legal_action_mask[action])
+
+
+def test_full_resume_restores_optimizer_and_opponent_pool(tmp_path: Path, capsys):
+    ckpt_dir = tmp_path / "resume_ckpts"
+    cfg1 = build_config(
+        preset="smoke",
+        overrides={
+            **FAST_OVERRIDES,
+            "critic_mode": "fused_oracle",
+            "oracle_channels": 16,
+            "oracle_blocks": 1,
+            "num_updates": 2,
+            "save_interval": 1,
+            "pool_fraction": 0.5,
+            "pool_snapshot_interval": 1,
+            "checkpoint_dir": str(ckpt_dir),
+        },
+    )
+    train(cfg1)
+    assert (ckpt_dir / "ckpt_000002.msgpack").exists()
+    assert (ckpt_dir / "ckpt_latest.msgpack").exists()
+    assert (ckpt_dir / "opt_latest.msgpack").exists()
+    assert (ckpt_dir / "actor_000001.msgpack").exists()
+    assert (ckpt_dir / "actor_000002.msgpack").exists()
+
+    # Resume from step 2 for 1 additional update -> should produce step 3 and restore opt_state + 2 pool snapshots.
+    capsys.readouterr()
+    cfg2 = cfg1.model_copy(
+        update={
+            "resume_from": str(ckpt_dir / "ckpt_000002.msgpack"),
+            "num_updates": 1,
+            "save_interval": 1,
+        }
+    )
+    train(cfg2)
+    out = capsys.readouterr().out
+    assert "opt_state=restored" in out
+    assert "Restored 2/16 historical opponent pool snapshots" in out
+    assert (ckpt_dir / "ckpt_000003.msgpack").exists()

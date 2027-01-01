@@ -13,7 +13,6 @@ import mahjax  # noqa: F401
 from flax.training.train_state import TrainState
 
 from moji.config import TrainConfig, resolve_dtype
-from moji.deltanet import MAX_ROUND_EVENTS
 from moji.features import (
     extract_compact_public_features,
     extract_oracle_extra,
@@ -29,7 +28,7 @@ from moji.ppo import (
     make_stepping_fn,
     select_action_value,
 )
-from moji.transformer import SeqTransformerHandles, build_packed_round_sequence
+from moji.transformer import MAX_CACHE_EVENTS, SeqTransformerHandles, build_packed_round_sequence
 
 
 def make_seq_train_step(
@@ -112,7 +111,7 @@ def make_seq_train_step(
         use_opp: jax.Array,
         key: jax.Array,
     ) -> tuple[Any, Transition]:
-        def _prefill_learner_chunk(state_c: Any) -> tuple[jax.Array, jax.Array]:
+        def _prefill_learner_chunk(state_c: Any) -> tuple[Any, jax.Array]:
             obs_c = jax.vmap(env.observe)(state_c)
             hdr_c = jax.vmap(extract_round_header)(obs_c)
             wind_c = obs_c["seat_wind"].astype(jnp.int32)
@@ -124,33 +123,26 @@ def make_seq_train_step(
                 env_state,
             )
             kv_chunks, clen_chunks = jax.lax.map(_prefill_learner_chunk, state_chunks)
-            init_kv_cache = kv_chunks.reshape(
-                envs_per_device, cfg.num_layers, 2, MAX_ROUND_EVENTS, cfg.num_kv_heads, head_dim
-            )
+            init_kv_cache = jax.tree.map(lambda x: x.reshape(envs_per_device, *x.shape[2:]), kv_chunks)
             init_cache_len = clen_chunks.reshape(envs_per_device)
         else:
             init_kv_cache, init_cache_len = _prefill_learner_chunk(env_state)
 
         if has_pool_slice:
-            def _prefill_opp(_: Any) -> tuple[jax.Array, jax.Array]:
+            def _prefill_opp(_: Any) -> tuple[Any, jax.Array]:
                 pool_st = jax.tree.map(lambda x: x[pure_envs:], env_state)
                 obs_p = jax.vmap(env.observe)(pool_st)
                 hdr_p = jax.vmap(extract_round_header)(obs_p)
                 wind_p = obs_p["seat_wind"].astype(jnp.int32)
                 return seq_handles.prefill_actor_cache(opp_actor_params, obs_p["action_history"], hdr_p, wind_p)
 
-            def _zero_opp(_: Any) -> tuple[jax.Array, jax.Array]:
-                return (
-                    jnp.zeros(
-                        (num_pool_envs, cfg.num_layers, 2, MAX_ROUND_EVENTS, cfg.num_kv_heads, head_dim),
-                        dtype=feat_dtype,
-                    ),
-                    jnp.zeros((num_pool_envs,), dtype=jnp.int32),
-                )
+            def _zero_opp(_: Any) -> tuple[Any, jax.Array]:
+                z_kv = jnp.zeros((num_pool_envs, MAX_CACHE_EVENTS, cfg.num_kv_heads, head_dim), dtype=feat_dtype)
+                return tuple((z_kv, z_kv) for _ in range(cfg.num_layers)), jnp.zeros((num_pool_envs,), dtype=jnp.int32)
 
             init_opp_kv, init_opp_clen = jax.lax.cond(use_opp, _prefill_opp, _zero_opp, operand=None)
         else:
-            init_opp_kv = jnp.zeros((0,), dtype=feat_dtype)
+            init_opp_kv = ()
             init_opp_clen = jnp.zeros((0,), dtype=jnp.int32)
 
         init_round = env_state.round_state.round.astype(jnp.int32)
@@ -215,7 +207,7 @@ def make_seq_train_step(
                 seat_is_learner = seat_mask[jnp.arange(envs_per_device), state.current_player]
                 is_learner = jnp.where(use_opp, seat_is_learner, jnp.bool_(True))
 
-                def _run_opp(_: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
+                def _run_opp(_: Any) -> tuple[jax.Array, Any, jax.Array]:
                     obs_pool = jax.tree.map(lambda x: x[pure_envs:], obs)
                     tiles_p = jax.vmap(lambda o: extract_compact_public_features(o, dtype=feat_dtype))(obs_pool)
                     q_tok_p = seq_handles.encode_actor_query(opp_actor_params, tiles_p)
@@ -239,7 +231,7 @@ def make_seq_train_step(
                     pool_act = jnp.where(is_learner[pure_envs:], action[pure_envs:], opp_act)
                     return pool_act, next_opp_kv, next_opp_clen
 
-                def _skip_opp(_: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
+                def _skip_opp(_: Any) -> tuple[jax.Array, Any, jax.Array]:
                     return action[pure_envs:], opp_kv, opp_clen
 
                 pool_action, opp_kv, opp_clen = jax.lax.cond(use_opp, _run_opp, _skip_opp, operand=None)
