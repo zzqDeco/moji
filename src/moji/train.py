@@ -178,6 +178,9 @@ def train(cfg: TrainConfig) -> None:
                 use_opp,
                 jax.random.split(step_key, num_devices),
             )
+            # Synchronize host once per update (<0.5ms overhead) so JAX never queues two
+            # updates deep on GPU; ensures SIGTERM / PAUSE_TRAINING stops cleanly with 0 steps lost.
+            jax.block_until_ready(metrics["policy_loss"])
 
             rel_update = update_idx - start_update
             should_snapshot = cfg.pool_fraction > 0.0 and (update_idx % cfg.pool_snapshot_interval == 0)

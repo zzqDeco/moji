@@ -137,7 +137,7 @@ def make_seq_train_step(
                 return seq_handles.prefill_actor_cache(opp_actor_params, obs_p["action_history"], hdr_p, wind_p)
 
             def _zero_opp(_: Any) -> tuple[Any, jax.Array]:
-                z_kv = jnp.zeros((num_pool_envs, MAX_CACHE_EVENTS, cfg.num_kv_heads, head_dim), dtype=feat_dtype)
+                z_kv = jnp.zeros((num_pool_envs, cfg.num_kv_heads, MAX_CACHE_EVENTS, head_dim), dtype=feat_dtype)
                 return tuple((z_kv, z_kv) for _ in range(cfg.num_layers)), jnp.zeros((num_pool_envs,), dtype=jnp.int32)
 
             init_opp_kv, init_opp_clen = jax.lax.cond(use_opp, _prefill_opp, _zero_opp, operand=None)

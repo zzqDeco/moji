@@ -21,7 +21,7 @@ import jax.numpy as jnp
 import mahjax  # noqa: F401
 from jax.typing import DTypeLike
 
-from moji.deltanet import MAX_ROUND_EVENTS, RMSNorm, SwiGLUFFN
+from moji.deltanet import MAX_ROUND_EVENTS, OneHotEmbed, RMSNorm, SwiGLUFFN, fused_one_hot_embed
 from moji.network import (
     OracleEncoder,
     ResBlock,
@@ -52,6 +52,48 @@ _WIND_HARMONIC_SIN = jnp.array(
 )
 
 
+RopeCache = tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+
+
+def precompute_2d_rope(tau: jax.Array, wind: jax.Array, head_dim: int) -> RopeCache:
+    """Precompute float32 `(cos_t, sin_t, cos_w, sin_w)` tables once across all layers."""
+    if head_dim % 8 != 0:
+        raise ValueError(f"apply_2d_rope requires head_dim % 8 == 0, got {head_dim}")
+    d_time = (head_dim // 4) * 3
+    d_wind = head_dim - d_time
+    half_t = d_time // 2
+    half_w = d_wind // 2
+
+    inv_freq = 1.0 / (10000.0 ** (jnp.arange(half_t, dtype=jnp.float32) * (2.0 / d_time)))
+    angles = tau.astype(jnp.float32)[..., None] * inv_freq[None, None, :]  # (B, L, half_t)
+    cos_t = jnp.cos(angles)[:, :, None, :]
+    sin_t = jnp.sin(angles)[:, :, None, :]
+
+    harm_idx = jnp.arange(half_w, dtype=jnp.int32) % 3
+    cos_table = _WIND_HARMONIC_COS[:, harm_idx]  # (4, half_w)
+    sin_table = _WIND_HARMONIC_SIN[:, harm_idx]  # (4, half_w)
+    w_idx = jnp.mod(wind.astype(jnp.int32), 4)  # (B, L)
+    cos_w = cos_table[w_idx][:, :, None, :]
+    sin_w = sin_table[w_idx][:, :, None, :]
+    return cos_t, sin_t, cos_w, sin_w
+
+
+def apply_precomputed_2d_rope(x: jax.Array, rope: RopeCache) -> jax.Array:
+    """Apply precomputed 2D `(Temporal, Mod-4 Cyclic Wind)` RoPE to `(B, L, H, D)`."""
+    cos_t, sin_t, cos_w, sin_w = rope
+    half_t = cos_t.shape[-1]
+    d_time = half_t * 2
+    half_w = cos_w.shape[-1]
+
+    x_f32 = x.astype(jnp.float32)
+    xt0, xt1 = x_f32[..., :half_t], x_f32[..., half_t:d_time]
+    rot_t = jnp.concatenate([xt0 * cos_t - xt1 * sin_t, xt0 * sin_t + xt1 * cos_t], axis=-1)
+
+    xw0, xw1 = x_f32[..., d_time : d_time + half_w], x_f32[..., d_time + half_w :]
+    rot_w = jnp.concatenate([xw0 * cos_w - xw1 * sin_w, xw0 * sin_w + xw1 * cos_w], axis=-1)
+    return jnp.concatenate([rot_t, rot_w], axis=-1).astype(x.dtype)
+
+
 def apply_2d_rope(x: jax.Array, tau: jax.Array, wind: jax.Array) -> jax.Array:
     """Apply 2D `(Temporal, Mod-4 Cyclic Wind)` RoPE to `(B, L, H, D)` with `D % 8 == 0`.
 
@@ -60,37 +102,7 @@ def apply_2d_rope(x: jax.Array, tau: jax.Array, wind: jax.Array) -> jax.Array:
       - `d_wind = D - d_time`: exact period-4 cyclic rotation over round wind `w in {0..3}`
         using `{-1, 0, +1}` tables so `R(w_q)^T R(w_e) == R((w_e - w_q) mod 4)` with 0 ULPs.
     """
-    head_dim = x.shape[-1]
-    if head_dim % 8 != 0:
-        raise ValueError(f"apply_2d_rope requires head_dim % 8 == 0, got {head_dim}")
-    d_time = (head_dim // 4) * 3
-    d_wind = head_dim - d_time
-    half_t = d_time // 2
-    half_w = d_wind // 2
-
-    x_f32 = x.astype(jnp.float32)
-
-    # Temporal RoPE
-    inv_freq = 1.0 / (10000.0 ** (jnp.arange(half_t, dtype=jnp.float32) * (2.0 / d_time)))
-    angles = tau.astype(jnp.float32)[..., None] * inv_freq[None, None, :]  # (B, L, half_t)
-    cos_t = jnp.cos(angles)[:, :, None, :]
-    sin_t = jnp.sin(angles)[:, :, None, :]
-    xt = x_f32[..., :d_time]
-    xt0, xt1 = xt[..., :half_t], xt[..., half_t:]
-    rot_t = jnp.concatenate([xt0 * cos_t - xt1 * sin_t, xt0 * sin_t + xt1 * cos_t], axis=-1)
-
-    # Exact period-4 Cyclic Wind RoPE
-    harm_idx = jnp.arange(half_w, dtype=jnp.int32) % 3
-    cos_table = _WIND_HARMONIC_COS[:, harm_idx]  # (4, half_w)
-    sin_table = _WIND_HARMONIC_SIN[:, harm_idx]  # (4, half_w)
-    w_idx = jnp.mod(wind.astype(jnp.int32), 4)  # (B, L)
-    cos_w = cos_table[w_idx][:, :, None, :]
-    sin_w = sin_table[w_idx][:, :, None, :]
-    xw = x_f32[..., d_time:]
-    xw0, xw1 = xw[..., :half_w], xw[..., half_w:]
-    rot_w = jnp.concatenate([xw0 * cos_w - xw1 * sin_w, xw0 * sin_w + xw1 * cos_w], axis=-1)
-
-    return jnp.concatenate([rot_t, rot_w], axis=-1).astype(x.dtype)
+    return apply_precomputed_2d_rope(x, precompute_2d_rope(tau, wind, x.shape[-1]))
 
 
 class PackedRoundSequence(NamedTuple):
@@ -272,17 +284,18 @@ class PublicEventEmbedder(nn.Module):
             axis=-1,
         )
 
-        h = (
-            nn.Embed(88, self.d_model, dtype=self.dtype, name="act_embed")(act_idx)
-            + nn.Embed(35, self.d_model, dtype=self.dtype, name="tile_embed")(tile_idx)
-            + nn.Embed(6, self.d_model, dtype=self.dtype, name="suit_embed")(suit_idx)
-            + nn.Embed(10, self.d_model, dtype=self.dtype, name="rank_embed")(rank_idx)
-            + nn.Embed(4, self.d_model, dtype=self.dtype, name="wind_embed")(wind)
-            + nn.Embed(3, self.d_model, dtype=self.dtype, name="tsumo_embed")(tsumo)
-            + nn.Embed(35, self.d_model, dtype=self.dtype, name="dora0_embed")(dora0_type_p1)
-            + nn.Dense(self.d_model, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype, name="meta_proj")(
-                meta_feats
-            )
+        h = fused_one_hot_embed(
+            [
+                OneHotEmbed(88, self.d_model, dtype=self.dtype, name="act_embed")(act_idx),
+                OneHotEmbed(35, self.d_model, dtype=self.dtype, name="tile_embed")(tile_idx),
+                OneHotEmbed(6, self.d_model, dtype=self.dtype, name="suit_embed")(suit_idx),
+                OneHotEmbed(10, self.d_model, dtype=self.dtype, name="rank_embed")(rank_idx),
+                OneHotEmbed(4, self.d_model, dtype=self.dtype, name="wind_embed")(wind),
+                OneHotEmbed(3, self.d_model, dtype=self.dtype, name="tsumo_embed")(tsumo),
+                OneHotEmbed(35, self.d_model, dtype=self.dtype, name="dora0_embed")(dora0_type_p1),
+            ]
+        ) + nn.Dense(self.d_model, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype, name="meta_proj")(
+            meta_feats
         )
         h = RMSNorm(dtype=self.dtype, name="out_norm")(h)
         return nn.Dense(self.d_model, use_bias=False, kernel_init=orthogonal(1.0), dtype=self.dtype, name="out_proj")(h)
@@ -335,13 +348,13 @@ class GQAAttention2DRoPE(nn.Module):
         self.q_norm = RMSNorm(dtype=self.dtype)
         self.k_norm = RMSNorm(dtype=self.dtype)
 
-    def _project_qkv(self, x: jax.Array, tau: jax.Array, wind: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def _project_qkv(self, x: jax.Array, rope: RopeCache) -> tuple[jax.Array, jax.Array, jax.Array]:
         bsz, seq_len, _ = x.shape
         q = self.q_norm(self.q_proj(x).reshape(bsz, seq_len, self.num_heads, self.head_dim))
         k = self.k_norm(self.k_proj(x).reshape(bsz, seq_len, self.num_kv_heads, self.head_dim))
         v = self.v_proj(x).reshape(bsz, seq_len, self.num_kv_heads, self.head_dim)
-        q = apply_2d_rope(q, tau, wind)
-        k = apply_2d_rope(k, tau, wind)
+        q = apply_precomputed_2d_rope(q, rope)
+        k = apply_precomputed_2d_rope(k, rope)
         return q, k, v
 
     def _attend(self, q: jax.Array, k: jax.Array, v: jax.Array, attn_mask: jax.Array) -> jax.Array:
@@ -362,111 +375,69 @@ class GQAAttention2DRoPE(nn.Module):
     def forward_masked(
         self,
         x: jax.Array,
-        tau: jax.Array,
-        wind: jax.Array,
+        rope: RopeCache,
         attn_mask: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        q, k, v = self._project_qkv(x, tau, wind)
-        return self._attend(q, k, v, attn_mask), k, v
-
-    def append_event_step(
-        self,
-        x_ev: jax.Array,
-        tau_ev: jax.Array,
-        wind_ev: jax.Array,
-        k_cache: jax.Array,
-        v_cache: jax.Array,
-        cache_len: jax.Array,
-        has_new: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        q_1, k_1, v_1 = self._project_qkv(x_ev, tau_ev, wind_ev)
-        b_idx = jnp.arange(x_ev.shape[0], dtype=jnp.int32)
-        write_idx = jnp.minimum(cache_len, MAX_ROUND_EVENTS - 1)
-        # Single-slot conditional write leaves k_cache/v_cache dead after scatter -> XLA in-place update.
-        write_k = jnp.where(has_new[:, None, None], k_1[:, 0].astype(k_cache.dtype), k_cache[b_idx, write_idx])
-        write_v = jnp.where(has_new[:, None, None], v_1[:, 0].astype(v_cache.dtype), v_cache[b_idx, write_idx])
-        new_k = k_cache.at[b_idx, write_idx].set(write_k)
-        new_v = v_cache.at[b_idx, write_idx].set(write_v)
-        mask = (jnp.arange(MAX_ROUND_EVENTS, dtype=jnp.int32)[None, :] <= write_idx[:, None])[:, None, None, :]
-        out = self._attend(q_1, new_k, new_v, mask)
-        return out, new_k, new_v
-
-    def query_decision_step(
-        self,
-        x_q: jax.Array,
-        tau_q: jax.Array,
-        wind_q: jax.Array,
-        k_cache: jax.Array,
-        v_cache: jax.Array,
-        cache_len: jax.Array,
-    ) -> jax.Array:
-        bsz = x_q.shape[0]
-        q_1, k_1, v_1 = self._project_qkv(x_q, tau_q, wind_q)
-        q_grp = q_1.reshape(bsz, 1, self.num_kv_heads, self.num_groups, self.head_dim)
-        scale = jnp.float32(self.head_dim**-0.5)
-
-        # Score cached public KVs and self token separately to avoid copying k_cache/v_cache.
-        scores_cache = jnp.einsum("bqgjd,bkgd->bgjqk", q_grp, k_cache, preferred_element_type=jnp.float32) * scale
-        cache_valid = (jnp.arange(MAX_ROUND_EVENTS, dtype=jnp.int32)[None, :] < cache_len[:, None])[
-            :, None, None, None, :
-        ]
-        scores_cache = jnp.where(cache_valid, scores_cache, jnp.float32(-1e9))
-        scores_self = jnp.einsum("bqgjd,bkgd->bgjqk", q_grp, k_1, preferred_element_type=jnp.float32) * scale
-
-        weights_all = jax.nn.softmax(jnp.concatenate([scores_cache, scores_self], axis=-1), axis=-1)
-        w_cache = weights_all[..., :MAX_ROUND_EVENTS].astype(self.dtype)
-        w_self = weights_all[..., MAX_ROUND_EVENTS:].astype(self.dtype)
-        ctx = (
-            jnp.einsum("bgjqk,bkgd->bqgjd", w_cache, v_cache, preferred_element_type=jnp.float32)
-            + jnp.einsum("bgjqk,bkgd->bqgjd", w_self, v_1, preferred_element_type=jnp.float32)
-        ).astype(self.dtype)
-        return self.o_proj(ctx.reshape(bsz, 1, self.d_model))
+        q, k, v = self._project_qkv(x, rope)
+        return self._attend(q, k, v, attn_mask), jnp.swapaxes(k, 1, 2), jnp.swapaxes(v, 1, 2)
 
     def fused_event_and_query_step(
         self,
         x_pair: jax.Array,
-        tau_pair: jax.Array,
-        wind_pair: jax.Array,
+        rope_pair: RopeCache,
         k_cache: jax.Array,
         v_cache: jax.Array,
         cache_len: jax.Array,
         new_cache_len: jax.Array,
         has_new: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        """Single-pass fused `[public_event, private_query]` step reading `(k_cache, v_cache)` once."""
+        """Single-pass fused `[public_event, private_query]` step on head-first `(B, G, S, D)` KV caches."""
         bsz = x_pair.shape[0]
-        q_pair, k_pair, v_pair = self._project_qkv(x_pair, tau_pair, wind_pair)
+        q_pair, k_pair, v_pair = self._project_qkv(x_pair, rope_pair)
         b_idx = jnp.arange(bsz, dtype=jnp.int32)
         write_idx = jnp.minimum(cache_len, MAX_CACHE_EVENTS - 1)
 
-        write_k = jnp.where(has_new[:, None, None], k_pair[:, 0].astype(k_cache.dtype), k_cache[b_idx, write_idx])
-        write_v = jnp.where(has_new[:, None, None], v_pair[:, 0].astype(v_cache.dtype), v_cache[b_idx, write_idx])
-        new_k = k_cache.at[b_idx, write_idx].set(write_k)
-        new_v = v_cache.at[b_idx, write_idx].set(write_v)
+        cur_k = k_cache[b_idx, :, write_idx, :]
+        cur_v = v_cache[b_idx, :, write_idx, :]
+        write_k = jnp.where(has_new[:, None, None], k_pair[:, 0].astype(k_cache.dtype), cur_k)
+        write_v = jnp.where(has_new[:, None, None], v_pair[:, 0].astype(v_cache.dtype), cur_v)
+        new_k = k_cache.at[b_idx, :, write_idx, :].set(write_k)
+        new_v = v_cache.at[b_idx, :, write_idx, :].set(write_v)
 
-        q_grp = q_pair.reshape(bsz, 2, self.num_kv_heads, self.num_groups, self.head_dim)
+        q_grp = jnp.swapaxes(
+            q_pair.reshape(bsz, 2, self.num_kv_heads, self.num_groups, self.head_dim), 1, 2
+        )  # (B, G, 2, J, D)
+        q_flat = q_grp.reshape(bsz, self.num_kv_heads, 2 * self.num_groups, self.head_dim)
         scale = jnp.float32(self.head_dim**-0.5)
 
-        scores_cache = jnp.einsum("bqgjd,bkgd->bgjqk", q_grp, new_k, preferred_element_type=jnp.float32) * scale
+        scores_cache = (
+            jnp.einsum("bgqd,bgkd->bgqk", q_flat, new_k, preferred_element_type=jnp.float32) * scale
+        ).reshape(bsz, self.num_kv_heads, 2, self.num_groups, MAX_CACHE_EVENTS)
         idx = jnp.arange(MAX_CACHE_EVENTS, dtype=jnp.int32)[None, :]
         mask_ev = idx <= write_idx[:, None]
         mask_q = idx < new_cache_len[:, None]
-        mask_both = jnp.stack([mask_ev, mask_q], axis=1)[:, None, None, :, :]
+        mask_both = jnp.stack([mask_ev, mask_q], axis=1)[:, None, :, None, :]
         scores_cache = jnp.where(mask_both, scores_cache, jnp.float32(-1e9))
 
-        k_q = k_pair[:, 1:2]
-        v_q = v_pair[:, 1:2]
-        score_q_self = jnp.einsum("bqgjd,bkgd->bgjqk", q_grp[:, 1:2], k_q, preferred_element_type=jnp.float32) * scale
-        col_self = jnp.concatenate([jnp.full_like(score_q_self, jnp.float32(-1e9)), score_q_self], axis=3)
+        k_q = k_pair[:, 1, :, :]
+        v_q = v_pair[:, 1, :, :]
+        score_q_self = (
+            jnp.einsum("bgjd,bgd->bgj", q_grp[:, :, 1, :, :], k_q, preferred_element_type=jnp.float32) * scale
+        )[..., None]
+        col_self = jnp.stack([jnp.full_like(score_q_self, jnp.float32(-1e9)), score_q_self], axis=2)
 
         weights_all = jax.nn.softmax(jnp.concatenate([scores_cache, col_self], axis=-1), axis=-1)
-        w_cache = weights_all[..., :MAX_CACHE_EVENTS].astype(self.dtype)
-        w_self_q = weights_all[:, :, :, 1:2, MAX_CACHE_EVENTS:].astype(self.dtype)
+        w_cache = weights_all[..., :MAX_CACHE_EVENTS].astype(self.dtype).reshape(
+            bsz, self.num_kv_heads, 2 * self.num_groups, MAX_CACHE_EVENTS
+        )
+        w_self_q = weights_all[:, :, 1, :, MAX_CACHE_EVENTS:].astype(jnp.float32)
 
-        ctx_both = jnp.einsum("bgjqk,bkgd->bqgjd", w_cache, new_v, preferred_element_type=jnp.float32)
-        ctx_q_self = jnp.einsum("bgjqk,bkgd->bqgjd", w_self_q, v_q, preferred_element_type=jnp.float32)
-        ctx_both = ctx_both.at[:, 1:2].add(ctx_q_self).astype(self.dtype)
-        return self.o_proj(ctx_both.reshape(bsz, 2, self.d_model)), new_k, new_v
+        ctx_both = jnp.einsum("bgqk,bgkd->bgqd", w_cache, new_v, preferred_element_type=jnp.float32).reshape(
+            bsz, self.num_kv_heads, 2, self.num_groups, self.head_dim
+        )
+        ctx_q_self = w_self_q * v_q[:, :, None, :].astype(jnp.float32)
+        ctx_both = ctx_both.at[:, :, 1, :, :].add(ctx_q_self).astype(self.dtype)
+        return self.o_proj(jnp.swapaxes(ctx_both, 1, 2).reshape(bsz, 2, self.d_model)), new_k, new_v
 
 
 class CausalTransformerBlock(nn.Module):
@@ -492,53 +463,18 @@ class CausalTransformerBlock(nn.Module):
     def forward_masked(
         self,
         x: jax.Array,
-        tau: jax.Array,
-        wind: jax.Array,
+        rope: RopeCache,
         attn_mask: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        attn_out, k, v = self.attn.forward_masked(self.attn_norm(x), tau, wind, attn_mask)
+        attn_out, k, v = self.attn.forward_masked(self.attn_norm(x), rope, attn_mask)
         x = x + attn_out
         x = x + self.ffn(self.ffn_norm(x))
         return x, k, v
 
-    def append_event_step(
-        self,
-        x_ev: jax.Array,
-        tau_ev: jax.Array,
-        wind_ev: jax.Array,
-        k_cache: jax.Array,
-        v_cache: jax.Array,
-        cache_len: jax.Array,
-        has_new: jax.Array,
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
-        attn_out, new_k, new_v = self.attn.append_event_step(
-            self.attn_norm(x_ev), tau_ev, wind_ev, k_cache, v_cache, cache_len, has_new
-        )
-        x_ev = x_ev + attn_out
-        x_ev = x_ev + self.ffn(self.ffn_norm(x_ev))
-        return x_ev, new_k, new_v
-
-    def query_decision_step(
-        self,
-        x_q: jax.Array,
-        tau_q: jax.Array,
-        wind_q: jax.Array,
-        k_cache: jax.Array,
-        v_cache: jax.Array,
-        cache_len: jax.Array,
-    ) -> jax.Array:
-        attn_out = self.attn.query_decision_step(
-            self.attn_norm(x_q), tau_q, wind_q, k_cache, v_cache, cache_len
-        )
-        x_q = x_q + attn_out
-        x_q = x_q + self.ffn(self.ffn_norm(x_q))
-        return x_q
-
     def fused_event_and_query_step(
         self,
         x_pair: jax.Array,
-        tau_pair: jax.Array,
-        wind_pair: jax.Array,
+        rope_pair: RopeCache,
         k_cache: jax.Array,
         v_cache: jax.Array,
         cache_len: jax.Array,
@@ -546,7 +482,7 @@ class CausalTransformerBlock(nn.Module):
         has_new: jax.Array,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         attn_out, new_k, new_v = self.attn.fused_event_and_query_step(
-            self.attn_norm(x_pair), tau_pair, wind_pair, k_cache, v_cache, cache_len, new_cache_len, has_new
+            self.attn_norm(x_pair), rope_pair, k_cache, v_cache, cache_len, new_cache_len, has_new
         )
         x_pair = x_pair + attn_out
         x_pair = x_pair + self.ffn(self.ffn_norm(x_pair))
@@ -595,12 +531,13 @@ class SeqTransformerTrunk(nn.Module):
     ) -> tuple[jax.Array, KVCache]:
         """Run all layers on `(B, S, d_model)` and return `(h_out, kv_cache)`.
 
-        `kv_cache` is a layer-first tuple of `(k_l, v_l)` pairs, each `(B, S, num_kv_heads, head_dim)`.
+        `kv_cache` is a layer-first tuple of head-first `(k_l, v_l)` pairs, each `(B, num_kv_heads, S, head_dim)`.
         """
         x = tokens.astype(self.dtype)
+        rope = precompute_2d_rope(tau, wind, self.d_model // self.num_heads)
         layer_kvs: list[LayerKV] = []
         for blk in self.blocks:
-            x, k, v = blk.forward_masked(x, tau, wind, attn_mask)
+            x, k, v = blk.forward_masked(x, rope, attn_mask)
             layer_kvs.append((k, v))
         return x, tuple(layer_kvs)
 
@@ -614,13 +551,14 @@ class SeqTransformerTrunk(nn.Module):
     ) -> jax.Array:
         """Run all layers without materializing a KV cache stack (optionally rematerializing per block)."""
         x = tokens.astype(self.dtype)
+        rope = precompute_2d_rope(tau, wind, self.d_model // self.num_heads)
         for blk in self.blocks:
             if remat:
-                x = nn.remat(lambda m, xi, ti, wi, mi: m.forward_masked(xi, ti, wi, mi)[0])(
-                    blk, x, tau, wind, attn_mask
+                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked(xi, ri, mi)[0])(
+                    blk, x, rope, attn_mask
                 )
             else:
-                x, _, _ = blk.forward_masked(x, tau, wind, attn_mask)
+                x, _, _ = blk.forward_masked(x, rope, attn_mask)
         return x
 
     def encode_query_token(self, tiles: jax.Array) -> jax.Array:
@@ -686,12 +624,13 @@ class SeqTransformerTrunk(nn.Module):
         x_pair = jnp.concatenate([ev_tok.astype(self.dtype), x_q], axis=1)  # (B, 2, d_model)
         tau_pair = jnp.concatenate([tau_ev, tau_q], axis=1)
         wind_pair = jnp.concatenate([wind_ev, wind_q], axis=1)
+        rope_pair = precompute_2d_rope(tau_pair, wind_pair, self.d_model // self.num_heads)
 
         new_layer_kvs: list[LayerKV] = []
         for l_idx, blk in enumerate(self.blocks):
             k_c, v_c = kv_cache[l_idx]
             x_pair, new_k, new_v = blk.fused_event_and_query_step(
-                x_pair, tau_pair, wind_pair, k_c, v_c, cache_len, new_cache_len, has_new_b
+                x_pair, rope_pair, k_c, v_c, cache_len, new_cache_len, has_new_b
             )
             new_layer_kvs.append((new_k, new_v))
 
