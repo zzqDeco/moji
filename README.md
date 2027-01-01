@@ -10,8 +10,9 @@
    - **`arch=resnet`（Baseline）**：1D 牌型 `TileConv` ResNet（`FusedOracleActorCritic` 共享公牌主干 + 19ch 全知 Oracle 侧支 + `oracle_dropout=0.25`），处理 `(34, 889)` 含静态牌河的牌型张量。
    - **`arch=seq_transformer`（路线 1：现代 LLM 因果序列 Transformer + KV Cache + 2D 掩码 Prefill PPO）**：
      - 采用 Pre-RMSNorm + **GQA (Grouped-Query Attention)** + QK-RMSNorm + **2D `(时间步, Mod-4 循环自风)` RoPE** + SwiGLU。
-     - **Rollout 阶段**：每桌维护单份公牌事件流 **KV Cache**，每步仅 $O(1)$ 追加 `0/1` 个新公牌事件，再以 `CompactTileStem` 编码当前行动者手牌/牌效生成 `1` 个私有查询 Token 查询公牌 KV（绝不写入共享缓存）。
+     - **Rollout 阶段**：每桌维护单份 head-first `(B, num_kv_heads, 128, head_dim)` 公牌事件流 **KV Cache**，每步仅 $O(1)$ 单遍融合追加 `0/1` 个新公牌事件并查询 `1` 个私有决策 Token（绝不写入共享缓存）。
      - **SGD 阶段（`seq_ppo.py`）**：将连续 `seq_chunk_len` 步打包为 `[公牌事件池, 私有决策查询]` 定长块，使用 **2D 公私隔离因果掩码**单次并行 Prefill 前反向，与 KV Cache 增量推理及单步评估保持数学等价（`float32` 误差 `< 1e-4`）。
+     - **Blackwell / GPU 内核优化**：采用 `OneHotEmbed` 单次 Tensor Core GEMM 消除小词表 `nn.Embed` 反向 `atomicAdd` 写争用、原生 cuDNN 1D `TileConv` 消除 `3×` 显存拼接膨胀、同输入 QKV / SwiGLU 横向融合 GEMM 以及 1× 预计算 2D RoPE，在 RTX PRO 6000 Blackwell G4 上稳态吞吐达 **`~145,000 steps/s`（`~14.5 s/upd`）**。
    - **`arch=hybrid_deltanet`（路线 2：分块并行 Gated DeltaNet 循环线性 KV + `TileConv` 混合架构）**：
      - 采用 **Gated DeltaNet** 快权重联想记忆 $S_{t+1} = \alpha_t S_t (I - \beta_t \hat{k}_t \hat{k}_t^\top) + \beta_t v_t \hat{k}_t^\top$，实现 16-token WY 精确分块并行扫描（`gated_deltanet_chunked`）与 $O(1)$ 增量单步递推（`gated_deltanet_recurrent_step`），再用 34 个可学习牌型查询向量从快权重记忆读出每张牌的时序上下文，拼接 `(34, 313)` 紧凑非牌河特征送入 `TileConv` ResNet。
 
@@ -106,10 +107,10 @@ moji-colab \
 ```
 
 - 保活期间每隔 `--keep-alive-interval`（默认 `45s`）执行一次极轻量的 JAX GPU 矩阵脉冲，原子更新 `save_dir/heartbeat.json` 并向 Jupyter 输出心跳日志。
-- **断线防丢档与自动续训（`--auto-resume` 默认开启）**：
-  - 每次 `save_interval` 原子保存完整模型权重（`ckpt_XXXXXX.msgpack` + `ckpt_latest.msgpack`）、优化器状态（`opt_latest.msgpack`）及历史对手池快照（`actor_XXXXXX.msgpack`）。
-  - 续训时 `moji-colab --auto-resume` 自动检测 `save_dir/stage2` 最新完整 Checkpoint，跳过已完成阶段并精确对齐 `train_state.step`、`opt_state`、学习率/熵切换节点（`switch_at`）以及历史对手池（`opponent_pool`）。
-  - 本地可并行运行 `scripts/sync_colab_gdrive.py --daemon --interval 180` 自动将 Colab 上的全部完整 Checkpoint 与日志增量同步到本地和 Google Drive（`My Drive/moji/runs/<run_name>/`）；机器异常回收后可执行 `scripts/recover_from_gdrive.py --run-name <run_name> --upload-to-colab` 一键恢复。
+- **随时零丢步暂停、断线防丢档与自动续训（`--auto-resume` 默认开启）**：
+  - 每隔 `rolling_save_interval`（默认 `10` 步）以及收到 `SIGTERM` / `SIGINT` / 检测到 `PAUSE_TRAINING` 标志文件时，按严格事务顺序原子落盘完整续训包：`opt_latest` → `env_latest`（8,192 桌实时牌局状态）→ `actor_latest` → `ckpt_latest`（最后写入作为原子提交点），配合每步主机同步，确保任何时刻暂停均在 1 个 update 内完成且 **0 步丢失**。
+  - 续训时 `moji-colab --auto-resume` 自动检测 `save_dir/stage2` 最新完整 Checkpoint，跳过已完成阶段并精确对齐 `train_state.step`、`opt_state`、`env_state`、确定性 RNG、学习率/熵切换节点（`switch_at`）以及历史对手池（`opponent_pool`）。
+  - 推荐在 Colab VM 内运行 `scripts/colab_in_vm_drive_sync.py` 将本地 NVMe 断点直连增量镜像至 `/content/drive/MyDrive/moji/runs/<run_name>/`（本地电脑零磁盘占用）；本地可运行 `scripts/colab_keepalive_daemon.py` 提供双层保活（`45s` TFE/Proxy HTTP 心跳 + `1500s` 轮转 WebSocket；当需临时占用机器时可设置 `MOJI_PASSIVE_KEEPALIVE=1` 切入无干扰被动保活，绝不中断内核、零 GPU 显存占用）。
 - 若想安全退出保活循环，只需执行 `touch /content/drive/MyDrive/moji/runs/exp1/STOP_KEEP_ALIVE` 或手动中断 Cell。
 
 ### 3. 普通远程 GPU 服务器训练
@@ -193,3 +194,11 @@ tests/
 - `entropy`：策略熵，早期应维持探索，切换至 `ent_coef_final` 后平滑下降而不坍缩为 `0`。
 - `kl`：策略单步更新散度，理想范围一般在 `0.005 ~ 0.03` 之间。
 - `eval@N vs rule_based`：关注 `avg_place`（低于 `2.500` 表示优于规则 AI）、`pts`（点数净胜）和 `1/2/3/4` 顺位分布。
+
+---
+
+## 开发规范、CI 与分支管理
+
+- **代码质量门禁**：本项目配置了 GitHub Actions CI（`.github/workflows/ci.yml`），对所有推送与 Pull Request 自动运行 `ruff check src/ scripts/ tests/` 与全量 `pytest -v`。
+- **分支策略**：`main` 保持稳定可复现与 CI 全绿；新架构、性能优化与基础设施变更使用语义化特性分支（`feat/*`、`perf/*`、`fix/*`、`chore/*`）通过 PR 合入。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **开源协议**：MIT License，详见 [LICENSE](LICENSE)。

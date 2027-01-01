@@ -1,4 +1,4 @@
-#!/Users/zhaoziqian/.local/share/uv/tools/google-colab-cli/bin/python
+#!/usr/bin/env python3
 """Incremental Colab -> Local -> Google Drive checkpoint/log archiver (one-shot or daemon)."""
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 IMMUTABLE_RE = re.compile(r"^(ckpt|actor)_\d+\.(msgpack|json)$")
 TOP_LEVEL_FILES = {
     "run_status.json",
@@ -130,7 +131,10 @@ def pull_from_colab(
     cached_session: Any = None,
 ) -> tuple[Any, int, int]:
     """Pull all new checkpoints and updated logs from Colab VM into `local_dir` atomically."""
-    from colab_cli.contents import ContentsClient
+    try:
+        from colab_cli.contents import ContentsClient
+    except ImportError:  # pragma: no cover - newer google-colab-cli layout
+        from colab_cli.commands.automation import ContentsClient
 
     sess = _get_fresh_colab_session(session_name, cached=cached_session)
     contents = ContentsClient(sess)
@@ -271,12 +275,12 @@ def push_to_gdrive(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sync Colab training checkpoints/logs to Local Mac and Google Drive.")
+    parser = argparse.ArgumentParser(description="Sync Colab training checkpoints/logs to local workspace and Google Drive.")
     parser.add_argument("--session", default=os.environ.get("COLAB_SESSION", "g4"))
     parser.add_argument("--remote-dir", default=os.environ.get("MOJI_REMOTE_DIR", "/content/runs/g4_oracle_v1"))
     parser.add_argument(
         "--local-dir",
-        default=os.environ.get("MOJI_LOCAL_DIR", "/Users/zhaoziqian/moji/runs/g4_oracle_v1"),
+        default=os.environ.get("MOJI_LOCAL_DIR", str(REPO_ROOT / "runs" / "g4_oracle_v1")),
     )
     parser.add_argument("--drive-root", default=os.environ.get("MOJI_DRIVE_ROOT", "moji"))
     parser.add_argument("--run-name", default=None, help="Drive subfolder under runs/ (defaults to local-dir basename).")

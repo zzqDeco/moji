@@ -1,5 +1,5 @@
-#!/Users/zhaoziqian/.local/share/uv/tools/google-colab-cli/bin/python
-"""One-command recovery from Google Drive -> Local Mac (and optionally -> fresh Colab VM)."""
+#!/usr/bin/env python3
+"""One-command recovery from Google Drive -> Local workspace (and optionally -> fresh Colab VM)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 NUM_ACTOR_RE = re.compile(r"^actor_(\d+)\.msgpack$")
 NUM_CKPT_RE = re.compile(r"^ckpt_(\d+)\.msgpack$")
 
@@ -63,7 +64,11 @@ def _download_folder(folder_id: str, target_dir: Path) -> int:
 
 def _upload_resume_set_to_colab(local_dir: Path, session_name: str, remote_dir: str, pool_size: int) -> None:
     from colab_cli.common import state
-    from colab_cli.contents import ContentsClient
+
+    try:
+        from colab_cli.contents import ContentsClient
+    except ImportError:  # pragma: no cover - newer google-colab-cli layout
+        from colab_cli.commands.automation import ContentsClient
 
     sess = state.get_session(session_name)
     contents = ContentsClient(sess)
@@ -134,7 +139,7 @@ def main() -> None:
     parser.add_argument("--pool-size", type=int, default=16)
     args = parser.parse_args()
 
-    local_dir = Path(args.local_dir) if args.local_dir else Path("/Users/zhaoziqian/moji/runs") / args.run_name
+    local_dir = Path(args.local_dir) if args.local_dir else REPO_ROOT / "runs" / args.run_name
     remote_dir = args.remote_dir or f"/content/runs/{args.run_name}"
 
     root_id = _find_folder(args.drive_root, "root")
