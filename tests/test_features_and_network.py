@@ -11,7 +11,9 @@ from mahjax import Action
 from moji.config import build_config
 from moji.features import (
     ORACLE_CHANNELS,
+    ORACLE_EXTRA_CHANNELS,
     PUBLIC_CHANNELS,
+    extract_oracle_extra,
     extract_oracle_features,
     extract_public_features,
 )
@@ -92,3 +94,55 @@ def test_cold_start_policy_bias_init_oracle_and_shared():
         assert float(bias[Action.RON]) == 2.0
         assert float(bias[Action.RIICHI]) == 0.5
         assert float(bias[0]) == 0.0
+
+
+def test_bfloat16_features_and_fused_oracle_dropout():
+    env = mahjax.make("red_4p", round_mode="single", order_points=[0, 0, 0, 0])
+    state = env.init(jax.random.PRNGKey(3))
+    priv_obs = env.observe_privileged(state)
+
+    pub_bf16 = extract_public_features(priv_obs, dtype=jnp.bfloat16)
+    extra_bf16 = extract_oracle_extra(priv_obs, dtype=jnp.bfloat16)
+    assert pub_bf16.shape == (34, PUBLIC_CHANNELS)
+    assert pub_bf16.dtype == jnp.bfloat16
+    assert extra_bf16.shape == (34, ORACLE_EXTRA_CHANNELS)
+    assert extra_bf16.dtype == jnp.bfloat16
+
+    cfg = build_config(
+        preset="smoke",
+        overrides={
+            "critic_mode": "fused_oracle",
+            "oracle_dropout": 0.5,
+            "channels": 32,
+            "blocks": 1,
+            "oracle_channels": 16,
+            "oracle_blocks": 1,
+        },
+    )
+    models = build_models(cfg, env.num_actions, dtype=jnp.float32)
+    params = models.init_params(jax.random.PRNGKey(9))
+    actor_params = models.extract_actor_params(params)
+
+    pub_batch = jnp.stack([extract_public_features(priv_obs), extract_public_features(priv_obs)], axis=0)
+    extra_batch = jnp.stack([extract_oracle_extra(priv_obs), extract_oracle_extra(priv_obs)], axis=0)
+
+    # Actor-only view must match fused policy logits identically.
+    actor_logits = models.apply_actor(actor_params, pub_batch)
+    det_logits_1, det_val_1 = models.apply_both(params, pub_batch, extra_batch, None, True)
+    det_logits_2, det_val_2 = models.apply_both(params, pub_batch, extra_batch, None, True)
+    np.testing.assert_allclose(np.asarray(actor_logits), np.asarray(det_logits_1), atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(det_val_1), np.asarray(det_val_2))
+
+    # Mutating oracle_extra must have zero effect on policy logits.
+    tampered_extra = jnp.zeros_like(extra_batch)
+    t_logits, t_val = models.apply_both(params, pub_batch, tampered_extra, None, True)
+    np.testing.assert_array_equal(np.asarray(det_logits_1), np.asarray(t_logits))
+    assert not np.array_equal(np.asarray(det_val_1), np.asarray(t_val))
+
+    # With oracle_dropout=0.5 and deterministic=False, different dropout keys should change critic values
+    # on a large enough batch.
+    big_pub = jnp.repeat(pub_batch[:1], 16, axis=0)
+    big_extra = jnp.repeat(extra_batch[:1], 16, axis=0)
+    _, d_val_a = models.apply_both(params, big_pub, big_extra, jax.random.PRNGKey(101), False)
+    _, d_val_b = models.apply_both(params, big_pub, big_extra, jax.random.PRNGKey(202), False)
+    assert not np.array_equal(np.asarray(d_val_a), np.asarray(d_val_b))

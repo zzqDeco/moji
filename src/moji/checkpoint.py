@@ -13,7 +13,13 @@ from flax import serialization
 
 from moji.config import TrainConfig
 from moji.features import PUBLIC_CHANNELS, extract_public_features
-from moji.network import PolicyNet, SharedActorCritic
+from moji.network import (
+    FUSED_ACTOR_KEYS,
+    FusedPolicyNet,
+    PolicyNet,
+    SharedActorCritic,
+    extract_fused_actor_params,
+)
 
 
 def _meta_path(path: Path) -> Path:
@@ -40,6 +46,8 @@ def save_checkpoint(
         "critic_mode": cfg.critic_mode,
         "channels": int(cfg.channels),
         "blocks": int(cfg.blocks),
+        "oracle_channels": int(cfg.oracle_channels),
+        "oracle_blocks": int(cfg.oracle_blocks),
         "num_bins": int(cfg.num_bins),
         "env": cfg.env,
         "round_mode": cfg.round_mode,
@@ -80,6 +88,13 @@ def _is_shared_param_tree(params: Any) -> bool:
     return isinstance(inner, dict) and "Dense_2" in inner and "Dense_3" in inner
 
 
+def _is_fused_param_tree(params: Any) -> bool:
+    if not isinstance(params, dict):
+        return False
+    inner = params.get("params", {})
+    return isinstance(inner, dict) and all(k in inner for k in FUSED_ACTOR_KEYS)
+
+
 def load_actor_inference_fn(
     checkpoint_path: str | Path,
     env_id: str | None = None,
@@ -102,6 +117,9 @@ def load_actor_inference_fn(
     if isinstance(restored, dict) and "actor" in restored and "critic" in restored:
         actor_params = restored["actor"]
         critic_mode = meta.get("critic_mode", "oracle")
+    elif _is_fused_param_tree(restored):
+        actor_params = extract_fused_actor_params(restored)
+        critic_mode = meta.get("critic_mode", "fused_oracle")
     else:
         actor_params = restored
         critic_mode = meta.get("critic_mode", "shared" if _is_shared_param_tree(actor_params) else "oracle")
@@ -110,7 +128,18 @@ def load_actor_inference_fn(
     blocks = int(meta.get("blocks", 9))
     num_bins = int(meta.get("num_bins", 193))
 
-    if critic_mode == "shared" or _is_shared_param_tree(actor_params):
+    if critic_mode == "fused_oracle" or _is_fused_param_tree(actor_params):
+        fused_policy = FusedPolicyNet(
+            num_actions=num_actions,
+            channels=channels,
+            blocks=blocks,
+            dtype=jnp.float32,
+        )
+        _ = fused_policy.apply(actor_params, jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=jnp.float32))
+
+        def _forward_logits(x: jax.Array) -> jax.Array:
+            return fused_policy.apply(actor_params, x)
+    elif critic_mode == "shared" or _is_shared_param_tree(actor_params):
         shared = SharedActorCritic(
             num_actions=num_actions,
             num_bins=num_bins,
@@ -118,7 +147,6 @@ def load_actor_inference_fn(
             blocks=blocks,
             dtype=jnp.float32,
         )
-        # Validate parameter structure eagerly against a dummy forward pass.
         _ = shared.apply(actor_params, jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=jnp.float32))
 
         def _forward_logits(x: jax.Array) -> jax.Array:
@@ -166,11 +194,22 @@ def load_params_for_resume(resume_path: str | Path, target_params: Any, critic_m
         loaded = serialization.from_bytes(target_params, raw)
         return loaded, start_step, "full_resume"
     except Exception:
-        if critic_mode != "oracle":
+        if critic_mode not in ("oracle", "fused_oracle"):
             raise
 
-    # Fall back to cross-stage actor transfer (keep freshly initialized critic).
     restored = serialization.msgpack_restore(raw)
+    if critic_mode == "fused_oracle":
+        if not _is_fused_param_tree(restored):
+            raise ValueError(f"Checkpoint {path} is not compatible with fused_oracle actor transfer")
+        actor_candidate = extract_fused_actor_params(restored)
+        target_actor = extract_fused_actor_params(target_params)
+        new_actor = serialization.from_bytes(target_actor, serialization.to_bytes(actor_candidate))
+        merged_inner = dict(target_params["params"])
+        for k in FUSED_ACTOR_KEYS:
+            merged_inner[k] = new_actor["params"][k]
+        return {"params": merged_inner}, 0, "actor_transfer"
+
+    # Legacy standalone oracle actor transfer (keep freshly initialized critic).
     if isinstance(restored, dict) and "actor" in restored and "critic" in restored:
         actor_candidate = restored["actor"]
     else:

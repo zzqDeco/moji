@@ -116,15 +116,30 @@ def train(cfg: TrainConfig) -> None:
             if len(opponent_pool) > cfg.pool_size:
                 opponent_pool.pop(0)
 
-        if (rel_update % cfg.log_interval == 0) or (update_idx == total_updates):
+        if rel_update == 1:
+            # Synchronize once to separate XLA compile + step 1 from steady-state speed.
+            _ = float(metrics["policy_loss"][0])
+            now = time.time()
+            metric_str = "  ".join(f"{name}={float(val[0]):.4f}" for name, val in metrics.items())
+            print(
+                f"update {update_idx}/{total_updates} (compile+step1={now - t_start:.1f}s)  "
+                f"pool={len(opponent_pool)}/{cfg.pool_size}  {metric_str}",
+                flush=True,
+            )
+            last_log_time = now
+            last_log_update = update_idx
+        elif (rel_update % cfg.log_interval == 0) or (update_idx == total_updates):
+            _ = float(metrics["policy_loss"][0])
             now = time.time()
             dt = max(now - last_log_time, 1e-6)
-            sps = (update_idx - last_log_update) * steps_per_update / dt
+            delta_u = max(update_idx - last_log_update, 1)
+            sps = delta_u * steps_per_update / dt
+            sec_per_upd = dt / delta_u
             elapsed_h = (now - t_start) / 3600.0
             metric_str = "  ".join(f"{name}={float(val[0]):.4f}" for name, val in metrics.items())
             print(
                 f"update {update_idx}/{total_updates}  {elapsed_h:.3f}h  {sps:,.0f} steps/s  "
-                f"pool={len(opponent_pool)}/{cfg.pool_size}  {metric_str}",
+                f"sec/upd={sec_per_upd:.2f}s  pool={len(opponent_pool)}/{cfg.pool_size}  {metric_str}",
                 flush=True,
             )
             last_log_time = now

@@ -13,10 +13,14 @@ from moji.config import build_config, validate_for_devices
 def test_colab_g4_preset_and_oom_backoff():
     cfg = build_config("colab_g4")
     validate_for_devices(cfg, 1)
-    assert cfg.num_envs == 16384
-    assert cfg.minibatch_size == 8192
-    assert cfg.channels == 384
-    assert cfg.blocks == 12
+    assert cfg.critic_mode == "fused_oracle"
+    assert cfg.oracle_dropout == 0.25
+    assert cfg.num_envs == 8192
+    assert cfg.minibatch_size == 4096
+    assert cfg.microbatch_size == 2048
+    assert cfg.ppo_epochs == 1
+    assert cfg.channels == 320
+    assert cfg.blocks == 10
     assert cfg.dtype == "bfloat16"
 
     # On macOS CPU CI, auto-detection resolves cleanly to smoke.
@@ -26,13 +30,13 @@ def test_colab_g4_preset_and_oom_backoff():
 
     def fake_train(c):
         seen_envs.append(c.num_envs)
-        if c.num_envs > 8192:
+        if c.num_envs > 4096:
             raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory while allocating buffer")
 
     used = _train_with_oom_backoff(cfg, train_fn=fake_train)
-    assert seen_envs == [16384, 12288, 8192]
-    assert used.num_envs == 8192
-    assert used.minibatch_size == 8192
+    assert seen_envs == [8192, 4096]
+    assert used.num_envs == 4096
+    assert used.minibatch_size == 4096
 
 
 def test_colab_runner_two_stage_and_keep_alive(tmp_path: Path):

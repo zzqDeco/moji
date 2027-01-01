@@ -1,4 +1,4 @@
-"""1D-Tile ResNet with channel attention, PolicyNet, ValueNet, and SharedActorCritic."""
+"""1D-Tile ResNet networks: FusedOracleActorCritic (shared trunk + Oracle side-branch), legacy Oracle, and Shared."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from jax.typing import DTypeLike
 from mahjax import Action
 
 from moji.config import TrainConfig, resolve_dtype
-from moji.features import ORACLE_CHANNELS, PUBLIC_CHANNELS
+from moji.features import ORACLE_CHANNELS, ORACLE_EXTRA_CHANNELS, PUBLIC_CHANNELS
 
 orthogonal = nn.initializers.orthogonal
+
+FUSED_ACTOR_KEYS = ("PublicTrunk", "PolicyDense_0", "PolicyDense_1")
 
 
 def make_policy_bias_init(
@@ -95,8 +97,113 @@ class ResNetBackbone(nn.Module):
         return x.reshape(x.shape[0], -1).astype(jnp.float32)
 
 
+class OracleEncoder(nn.Module):
+    """Lightweight side-branch encoding ONLY the 19 privileged hidden-information planes."""
+
+    channels: int = 128
+    blocks: int = 2
+    dtype: DTypeLike = jnp.bfloat16
+
+    @nn.compact
+    def __call__(self, x: jax.Array) -> jax.Array:
+        x = x.astype(self.dtype)
+        x = TileConv(self.channels, self.dtype)(x)
+        emb = self.param("oracle_tile_embedding", orthogonal(2**0.5), (34, self.channels))
+        x = x + emb.astype(self.dtype)
+        for _ in range(self.blocks):
+            x = ResBlock(self.channels, self.dtype)(x)
+        x = nn.relu(nn.LayerNorm(dtype=self.dtype)(x))
+        x = nn.relu(TileConv(16, self.dtype)(x))
+        return x.reshape(x.shape[0], -1).astype(jnp.float32)
+
+
+class FusedPolicyNet(nn.Module):
+    """Deployment/actor-only view matching the public policy submodules of FusedOracleActorCritic."""
+
+    num_actions: int
+    channels: int = 320
+    blocks: int = 10
+    dtype: DTypeLike = jnp.float32
+    pass_bias: float = 0.0
+    win_bias: float = 0.0
+    riichi_bias: float = 0.0
+
+    @nn.compact
+    def __call__(self, pub_x: jax.Array) -> jax.Array:
+        h_pub = ResNetBackbone(channels=self.channels, blocks=self.blocks, dtype=self.dtype, name="PublicTrunk")(pub_x)
+        p = nn.relu(nn.Dense(512, kernel_init=orthogonal(2**0.5), name="PolicyDense_0")(h_pub))
+        bias_init = make_policy_bias_init(
+            self.num_actions,
+            pass_bias=self.pass_bias,
+            win_bias=self.win_bias,
+            riichi_bias=self.riichi_bias,
+        )
+        return nn.Dense(self.num_actions, kernel_init=orthogonal(0.01), bias_init=bias_init, name="PolicyDense_1")(p)
+
+
+class FusedOracleActorCritic(nn.Module):
+    """Shared high-capacity public trunk + lightweight 19-channel Oracle critic branch with dropout.
+
+    Policy logits depend strictly on `h_pub`. Value logits consume `[h_pub, h_oracle]`,
+    where `oracle_extra` is dropped whole per-sample during SGD updates (`oracle_dropout`)
+    so the shared public trunk is forced to infer opponent hands from public history.
+    """
+
+    num_actions: int
+    num_bins: int = 193
+    channels: int = 320
+    blocks: int = 10
+    oracle_channels: int = 128
+    oracle_blocks: int = 2
+    oracle_dropout: float = 0.25
+    dtype: DTypeLike = jnp.bfloat16
+    pass_bias: float = 0.0
+    win_bias: float = 0.0
+    riichi_bias: float = 0.0
+
+    @nn.compact
+    def __call__(
+        self,
+        pub_x: jax.Array,
+        oracle_extra: jax.Array,
+        deterministic: bool = True,
+    ) -> tuple[jax.Array, jax.Array]:
+        h_pub = ResNetBackbone(channels=self.channels, blocks=self.blocks, dtype=self.dtype, name="PublicTrunk")(pub_x)
+
+        p = nn.relu(nn.Dense(512, kernel_init=orthogonal(2**0.5), name="PolicyDense_0")(h_pub))
+        bias_init = make_policy_bias_init(
+            self.num_actions,
+            pass_bias=self.pass_bias,
+            win_bias=self.win_bias,
+            riichi_bias=self.riichi_bias,
+        )
+        logits = nn.Dense(self.num_actions, kernel_init=orthogonal(0.01), bias_init=bias_init, name="PolicyDense_1")(p)
+
+        if not deterministic and self.oracle_dropout > 0.0:
+            drop_key = self.make_rng("dropout")
+            keep = jax.random.bernoulli(
+                drop_key,
+                1.0 - self.oracle_dropout,
+                (oracle_extra.shape[0], 1, 1),
+            ).astype(oracle_extra.dtype)
+            oracle_in = oracle_extra * keep
+        else:
+            oracle_in = oracle_extra
+
+        h_oracle = OracleEncoder(
+            channels=self.oracle_channels,
+            blocks=self.oracle_blocks,
+            dtype=self.dtype,
+            name="OracleEncoder_0",
+        )(oracle_in)
+        v_in = jnp.concatenate([h_pub, h_oracle], axis=-1)
+        v = nn.relu(nn.Dense(512, kernel_init=orthogonal(2**0.5), name="ValueDense_0")(v_in))
+        value_logits = nn.Dense(self.num_bins, kernel_init=orthogonal(0.01), name="ValueDense_1")(v)
+        return logits, value_logits
+
+
 class PolicyNet(nn.Module):
-    """Actor network mapping public (batch, 34, 889) features to action logits."""
+    """Legacy standalone actor network mapping public (batch, 34, 889) features to action logits."""
 
     num_actions: int
     channels: int = 256
@@ -120,7 +227,7 @@ class PolicyNet(nn.Module):
 
 
 class ValueNet(nn.Module):
-    """Critic network mapping public or oracle features to HL-Gauss value logits."""
+    """Legacy standalone critic network mapping public or full oracle features to HL-Gauss value logits."""
 
     num_bins: int = 193
     channels: int = 256
@@ -166,18 +273,76 @@ class SharedActorCritic(nn.Module):
 
 @dataclass(frozen=True)
 class ModelBundle:
-    """Unified interface for oracle (separate Actor/Critic) and shared Actor-Critic."""
+    """Unified interface for fused_oracle, legacy oracle, and shared Actor-Critic."""
 
     critic_mode: str
     init_params: Callable[[jax.Array], Any]
     apply_actor: Callable[[Any, jax.Array], jax.Array]
-    apply_both: Callable[[Any, jax.Array, jax.Array], tuple[jax.Array, jax.Array]]
+    apply_both: Callable[[Any, jax.Array, jax.Array, jax.Array | None, bool], tuple[jax.Array, jax.Array]]
     extract_actor_params: Callable[[Any], Any]
+
+
+def extract_fused_actor_params(full_params: Any) -> dict[str, Any]:
+    """Slice strictly the public actor parameters out of a FusedOracleActorCritic PyTree."""
+    inner = full_params["params"]
+    return {"params": {k: inner[k] for k in FUSED_ACTOR_KEYS}}
 
 
 def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = None) -> ModelBundle:
     """Construct Flax model modules and adapter callables for a training config."""
     act_dtype = resolve_dtype(cfg.dtype) if dtype is None else dtype
+
+    if cfg.critic_mode == "fused_oracle":
+        fused = FusedOracleActorCritic(
+            num_actions=num_actions,
+            num_bins=cfg.num_bins,
+            channels=cfg.channels,
+            blocks=cfg.blocks,
+            oracle_channels=cfg.oracle_channels,
+            oracle_blocks=cfg.oracle_blocks,
+            oracle_dropout=cfg.oracle_dropout,
+            dtype=act_dtype,
+            pass_bias=cfg.init_pass_bias,
+            win_bias=cfg.init_win_bias,
+            riichi_bias=cfg.init_riichi_bias,
+        )
+        actor_view = FusedPolicyNet(
+            num_actions=num_actions,
+            channels=cfg.channels,
+            blocks=cfg.blocks,
+            dtype=act_dtype,
+            pass_bias=cfg.init_pass_bias,
+            win_bias=cfg.init_win_bias,
+            riichi_bias=cfg.init_riichi_bias,
+        )
+
+        def init_params(key: jax.Array) -> Any:
+            dummy_pub = jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=act_dtype)
+            dummy_extra = jnp.zeros((1, 34, ORACLE_EXTRA_CHANNELS), dtype=act_dtype)
+            return fused.init(key, dummy_pub, dummy_extra, deterministic=True)
+
+        def apply_actor(actor_params: Any, pub_x: jax.Array) -> jax.Array:
+            return actor_view.apply(actor_params, pub_x)
+
+        def apply_both(
+            params: Any,
+            pub_x: jax.Array,
+            critic_x: jax.Array,
+            drop_key: jax.Array | None,
+            deterministic: bool,
+        ) -> tuple[jax.Array, jax.Array]:
+            if deterministic or cfg.oracle_dropout <= 0.0:
+                return fused.apply(params, pub_x, critic_x, deterministic=True)
+            assert drop_key is not None
+            return fused.apply(params, pub_x, critic_x, deterministic=False, rngs={"dropout": drop_key})
+
+        return ModelBundle(
+            critic_mode="fused_oracle",
+            init_params=init_params,
+            apply_actor=apply_actor,
+            apply_both=apply_both,
+            extract_actor_params=extract_fused_actor_params,
+        )
 
     if cfg.critic_mode == "oracle":
         actor = PolicyNet(
@@ -198,8 +363,8 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
 
         def init_params(key: jax.Array) -> dict[str, Any]:
             a_key, c_key = jax.random.split(key)
-            dummy_pub = jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=jnp.float32)
-            dummy_oracle = jnp.zeros((1, 34, ORACLE_CHANNELS), dtype=jnp.float32)
+            dummy_pub = jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=act_dtype)
+            dummy_oracle = jnp.zeros((1, 34, ORACLE_CHANNELS), dtype=act_dtype)
             return {
                 "actor": actor.init(a_key, dummy_pub),
                 "critic": critic.init(c_key, dummy_oracle),
@@ -208,7 +373,14 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
         def apply_actor(actor_params: Any, pub_x: jax.Array) -> jax.Array:
             return actor.apply(actor_params, pub_x)
 
-        def apply_both(params: Any, pub_x: jax.Array, critic_x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        def apply_both(
+            params: Any,
+            pub_x: jax.Array,
+            critic_x: jax.Array,
+            drop_key: jax.Array | None,
+            deterministic: bool,
+        ) -> tuple[jax.Array, jax.Array]:
+            del drop_key, deterministic
             return actor.apply(params["actor"], pub_x), critic.apply(params["critic"], critic_x)
 
         def extract_actor_params(params: Any) -> Any:
@@ -234,14 +406,20 @@ def build_models(cfg: TrainConfig, num_actions: int, dtype: DTypeLike | None = N
     )
 
     def init_params(key: jax.Array) -> Any:
-        dummy_pub = jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=jnp.float32)
+        dummy_pub = jnp.zeros((1, 34, PUBLIC_CHANNELS), dtype=act_dtype)
         return shared.init(key, dummy_pub)
 
     def apply_actor(actor_params: Any, pub_x: jax.Array) -> jax.Array:
         return shared.apply(actor_params, pub_x)[0]
 
-    def apply_both(params: Any, pub_x: jax.Array, critic_x: jax.Array) -> tuple[jax.Array, jax.Array]:
-        del critic_x
+    def apply_both(
+        params: Any,
+        pub_x: jax.Array,
+        critic_x: jax.Array,
+        drop_key: jax.Array | None,
+        deterministic: bool,
+    ) -> tuple[jax.Array, jax.Array]:
+        del critic_x, drop_key, deterministic
         return shared.apply(params, pub_x)
 
     def extract_actor_params(params: Any) -> Any:
