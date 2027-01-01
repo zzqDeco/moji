@@ -1,4 +1,4 @@
-#!/Users/zhaoziqian/.local/share/uv/tools/google-colab-cli/bin/python
+#!/usr/bin/env python3
 """Multi-layer Colab keep-alive supervisor: TFE HTTP pings, proxy refresh, rotating WebSockets, and auto-sync."""
 
 from __future__ import annotations
@@ -15,17 +15,22 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 from colab_cli.common import state
-from colab_cli.contents import ContentsClient
 from colab_cli.state import SessionState
 
+try:
+    from colab_cli.contents import ContentsClient
+except ImportError:  # pragma: no cover - newer google-colab-cli layout
+    from colab_cli.commands.automation import ContentsClient
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION_NAME = os.environ.get("COLAB_SESSION", "g4")
 RUN_NAME = os.environ.get("MOJI_RUN_NAME", "g4_transformer_v1")
 PRESET = os.environ.get("MOJI_PRESET", "colab_g4_transformer")
 REMOTE_DIR = os.environ.get("MOJI_REMOTE_DIR", f"/content/runs/{RUN_NAME}")
-LOCAL_DIR = Path(os.environ.get("MOJI_LOCAL_DIR", f"/Users/zhaoziqian/moji/runs/{RUN_NAME}"))
-DRIVER_SCRIPT = Path("/Users/zhaoziqian/moji/scripts/colab_kernel_driver.py")
+LOCAL_DIR = Path(os.environ.get("MOJI_LOCAL_DIR", str(REPO_ROOT / "runs" / RUN_NAME)))
+DRIVER_SCRIPT = Path(os.environ.get("MOJI_DRIVER_SCRIPT", str(REPO_ROOT / "scripts" / "colab_kernel_driver.py")))
 ENABLE_LOCAL_SYNC = os.environ.get("MOJI_LOCAL_SYNC", "0").strip().lower() in ("1", "true", "yes")
-ROOT_STOP_FILE = Path(os.environ.get("MOJI_STOP_FILE", "/Users/zhaoziqian/moji/STOP_KEEP_ALIVE"))
+ROOT_STOP_FILE = Path(os.environ.get("MOJI_STOP_FILE", str(REPO_ROOT / "STOP_KEEP_ALIVE")))
 STOP_FILE = LOCAL_DIR / "STOP_KEEP_ALIVE"
 
 
