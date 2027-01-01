@@ -104,7 +104,10 @@ def make_seq_train_step(
         return ev_act, ev_wind, ev_tsumo
 
     def ent_coef_at(step: jax.Array) -> jax.Array:
-        return jnp.where(step < switch_step, cfg.ent_coef, cfg.ent_coef_final)
+        if cfg.ent_schedule == "linear":
+            frac = jnp.clip(step.astype(jnp.float32) / jnp.maximum(jnp.float32(switch_step), 1.0), 0.0, 1.0)
+            return jnp.float32(cfg.ent_coef) + frac * jnp.float32(cfg.ent_coef_final - cfg.ent_coef)
+        return jnp.where(step < switch_step, jnp.float32(cfg.ent_coef), jnp.float32(cfg.ent_coef_final))
 
     def rollout(
         params: Any,
@@ -176,7 +179,7 @@ def make_seq_train_step(
                     _encode_obs_chunk, state_chunks
                 )
                 obs = jax.tree.map(lambda x: x.reshape(envs_per_device, *x.shape[2:]), obs_chunks)
-                q_tok = q_tok_chunks.reshape(envs_per_device, -1)
+                q_tok = jax.tree.map(lambda x: x.reshape(envs_per_device, *x.shape[2:]), q_tok_chunks)
                 h_oracle = h_ora_chunks.reshape(envs_per_device, -1)
                 round_hdr = hdr_chunks.reshape(envs_per_device, 6)
                 seat_wind = wind_chunks.reshape(envs_per_device)

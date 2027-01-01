@@ -180,7 +180,10 @@ def make_train_step(
         return models.extract_train_inputs(obs_batch, feat_dtype)
 
     def ent_coef_at(step: jax.Array) -> jax.Array:
-        return jnp.where(step < switch_step, cfg.ent_coef, cfg.ent_coef_final)
+        if cfg.ent_schedule == "linear":
+            frac = jnp.clip(step.astype(jnp.float32) / jnp.maximum(jnp.float32(switch_step), 1.0), 0.0, 1.0)
+            return jnp.float32(cfg.ent_coef) + frac * jnp.float32(cfg.ent_coef_final - cfg.ent_coef)
+        return jnp.where(step < switch_step, jnp.float32(cfg.ent_coef), jnp.float32(cfg.ent_coef_final))
 
     def rollout(
         params: Any,

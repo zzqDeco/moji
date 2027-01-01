@@ -62,6 +62,8 @@ def _build_base_meta(step: int, cfg: TrainConfig) -> dict[str, Any]:
         "stem_channels": int(cfg.stem_channels),
         "stem_blocks": int(cfg.stem_blocks),
         "seq_chunk_len": int(cfg.seq_chunk_len),
+        "tile_skip": bool(cfg.tile_skip),
+        "tile_cross_attn": bool(cfg.tile_cross_attn),
         "num_bins": int(cfg.num_bins),
         "env": cfg.env,
         "round_mode": cfg.round_mode,
@@ -328,6 +330,8 @@ def load_actor_inference_fn(
             "stem_channels",
             "stem_blocks",
             "seq_chunk_len",
+            "tile_skip",
+            "tile_cross_attn",
             "num_bins",
         ):
             if key in meta:
