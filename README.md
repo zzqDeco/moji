@@ -1,147 +1,161 @@
-# moji — 纯强化学习（Zero-Human-Data）日本麻将 AI 训练框架
+# moji
 
-基于 **JAX + [Mahjax](https://github.com/nissymori/mahjax) (`0.4.1`) + Flax + Optax** 的纯自我对弈强化学习日本麻将训练框架。完全不使用人类牌谱，支持 **Mac 本地开发/评估/对战** 与 **远程 NVIDIA GPU 单卡/多卡全速训练**。
+[![CI](https://github.com/zzqDeco/moji/actions/workflows/ci.yml/badge.svg)](https://github.com/zzqDeco/moji/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![JAX](https://img.shields.io/badge/JAX-Flax%20%7C%20Optax-9cf.svg)](https://github.com/jax-ml/jax)
 
----
+**A Pure Reinforcement Learning Framework for Four-Player Japanese Riichi Mahjong in JAX**
 
-## 核心设计（破解纯 RL 日麻难点 & 三架构对比实验）
-
-1. **三种可切换主干架构（统一通过 `arch=...` 切换，方便公平消融对比）**
-   - **`arch=resnet`（Baseline）**：1D 牌型 `TileConv` ResNet（`FusedOracleActorCritic` 共享公牌主干 + 19ch 全知 Oracle 侧支 + `oracle_dropout=0.25`），处理 `(34, 889)` 含静态牌河的牌型张量。
-   - **`arch=seq_transformer`（路线 1：现代 LLM 因果序列 Transformer + KV Cache + 2D 掩码 Prefill PPO）**：
-     - 采用 Pre-RMSNorm + **GQA (Grouped-Query Attention)** + QK-RMSNorm + **2D `(时间步, Mod-4 循环自风)` RoPE** + SwiGLU。
-     - **Rollout 阶段**：每桌维护单份 head-first `(B, num_kv_heads, 128, head_dim)` 公牌事件流 **KV Cache**，每步仅 $O(1)$ 单遍融合追加 `0/1` 个新公牌事件并查询 `1` 个私有决策 Token（绝不写入共享缓存）。
-     - **SGD 阶段（`seq_ppo.py`）**：将连续 `seq_chunk_len` 步打包为 `[公牌事件池, 私有决策查询]` 定长块，使用 **2D 公私隔离因果掩码**单次并行 Prefill 前反向，与 KV Cache 增量推理及单步评估保持数学等价（`float32` 误差 `< 1e-4`）。
-     - **Blackwell / GPU 内核优化**：采用 `OneHotEmbed` 单次 Tensor Core GEMM 消除小词表 `nn.Embed` 反向 `atomicAdd` 写争用、原生 cuDNN 1D `TileConv` 消除 `3×` 显存拼接膨胀、同输入 QKV / SwiGLU 横向融合 GEMM 以及 1× 预计算 2D RoPE，在 RTX PRO 6000 Blackwell G4 上稳态吞吐达 **`~145,000 steps/s`（`~14.5 s/upd`）**。
-     - **`v2` 架构升级（`colab_g4_transformer_v2`）**：将 `CompactTileStem` 扩充至 `5 blocks × 192 ch` 并引入归一化逐牌残差直连（`tile_skip=True`），新增复用顶层公开 KV 的 **34 牌 2D-RoPE 交叉历史读出 + 融合 `E+1` 可学习 Attention Sink**（`tile_cross_attn=True`，`round_step == 0` 严格归零且保持三路 `atol=1e-4` 等价），配合 `minibatch_size=4096`（`microbatch_size=4096` 单遍无累加，每轮 512 次梯度更新）、线性熵退火（`ent_schedule="linear"`）与近因加权历史对手池（`pool_sampling="linear"`），同时完全向后兼容 `v1` 断点。
-   - **`arch=hybrid_deltanet`（路线 2：分块并行 Gated DeltaNet 循环线性 KV + `TileConv` 混合架构）**：
-     - 采用 **Gated DeltaNet** 快权重联想记忆 $S_{t+1} = \alpha_t S_t (I - \beta_t \hat{k}_t \hat{k}_t^\top) + \beta_t v_t \hat{k}_t^\top$，实现 16-token WY 精确分块并行扫描（`gated_deltanet_chunked`）与 $O(1)$ 增量单步递推（`gated_deltanet_recurrent_step`），再用 34 个可学习牌型查询向量从快权重记忆读出每张牌的时序上下文，拼接 `(34, 313)` 紧凑非牌河特征送入 `TileConv` ResNet。
-
-2. **非对称全知价值网络（Fused Oracle Critic，默认 `critic_mode=fused_oracle`）**
-   - **Actor（策略网络）**：严格只读取合法公开信息与自身手牌（ResNet 为 `(34, 889)`，路线 1/2 为 `(34, 313)` + `action_history`）。
-   - **Oracle 侧支**：仅在训练时调用 `env.observe_privileged(state)`，额外编码 **19 个隐藏信息通道**（三家暗牌张数 `12` + 三家赤宝牌 `3` + 牌山精确剩余枚数 `4`），在 SGD 中以 `oracle_dropout=0.25` 整样本随机丢弃，迫使共享公牌主干学会从公开历史推理对手手牌。
-   - **零泄漏保证**：`extract_public_features` 与 `extract_compact_public_features` 只显式读取 26 个公开字段，并由单元测试验证篡改暗牌或同块中其他玩家的私有决策对 Actor 输出零影响。
-   - 同时支持 `critic_mode=shared`（纯公开共享主干）以及 `arch=resnet` 下的历史双塔 `critic_mode=oracle`。
-
-2. **冷启动动作先验偏置 + 两阶段课程学习**
-   - 初始化策略输出头偏置：`PASS = +1.5`、`TSUMO/RON = +2.0`、`RIICHI = +0.5`，防止早期随机副露导致“有形无役”死锁。
-   - 支持 `--resume-from` 跨阶段迁移（如从单局 `stage1_single` 的 `actor_latest.msgpack` 迁移到半庄 `single_gpu` / `multi_gpu`，保留已学牌效并重置半庄 Critic）。
-   - 支持两种优化目标：`objective=score_plus_uma`（点数 + 顺位点，默认天凤 `[350, 50, -150, -250]`）与 `objective=placement_only`（纯顺位分，如天凤七段 `[0.90, 0.45, 0.0, -1.35]`）。
-
-3. **历史对手池自博弈（Zero-Recompilation Opponent Pool）**
-   - 维护 CPU 内存中的历史快照环形池（默认 `pool_size=16`，每 `pool_snapshot_interval` 步保存一次）。
-   - `pool_fraction` 比例的对局采用 6 种均衡的 `2 Learner vs 2 Opponent` 座位排布，避免陷入石头剪刀布策略循环；`use_opp` 作为 JAX `bool` 标量传入，池激活时不触发 `pmap` 重编译。
-
-4. **HL-Gauss 分布型价值头 + 复式麻将评估**
-   - Critic 使用 193-bin 的 HL-Gauss 分类交叉熵损失，比均方误差更能适应日麻长尾点数分布。
-   - `moji-eval` 实现 **复式麻将（Duplicate Mahjong）**：同一批起始牌山（及按 `(round, honba)` 确定性派生的后续各局牌山）克隆 4 桌，让待测 AI 分别坐东南西北各打一遍，显著降低发牌方差。
+`moji` is an end-to-end self-play reinforcement learning framework for four-player Japanese Riichi Mahjong built on **JAX**, **[Mahjax](https://github.com/nissymori/mahjax) (`0.4.1`)**, **Flax**, and **Optax**. Trained strictly *tabula rasa* without human game logs or supervised pretraining, `moji` combines hardware-resident vectorized simulation, asymmetric privileged value estimation with provable zero hidden-information leakage, distributional HL-Gauss critics, historical opponent-pool self-play, and modern sequence architectures engineered for high throughput on NVIDIA Tensor Core GPUs.
 
 ---
 
-## 环境安装
+## Architectural Overview
 
-### 本地 Mac（CPU 开发、测试、评估与人机对战）
+`moji` provides three interchangeable neural backbones under a unified `ModelBundle` interface (`arch=resnet | seq_transformer | hybrid_deltanet`) to enable controlled ablation studies across spatial, causal-attention, and linear-recurrent inductive biases.
+
+### 1. Spatial 1D `TileConv` ResNet (`arch=resnet`)
+- Processes `(34, 889)` tile-aligned public and private-hand feature tensors using intra-suit width-3 convolutions (`TileConv`, preserving suit boundaries across *manzu*, *pinzu*, and *souzu* while isolating honor tiles) with Squeeze-and-Excitation residual blocks.
+
+### 2. Causal Sequence Transformer with Incremental KV Caching (`arch=seq_transformer`)
+- Models a round (*kyoku*) as an ordered stream of public table events queried by private decision tokens using Pre-RMSNorm **Grouped-Query Attention (GQA)**, per-head QK-RMSNorm, SwiGLU feed-forward networks, and **2D `(Temporal Step, Mod-4 Cyclic Seat Wind)` Rotary Position Embeddings (RoPE)** constructed from exact fourth-roots-of-unity tables (`0`-ULP relative-wind rotation invariance).
+- **Three Mathematically Equivalent Execution Modes (`atol = 1e-4` in `float32`)**:
+  1. **Incremental KV-Cached Rollout**: Maintains one head-first `(B, num_kv_heads, 128, head_dim)` public event KV cache per table, performing fused $O(1)$ public-event appends and $O(1)$ private decision queries without writing private hand representations into shared table state.
+  2. **2D-Masked Chunk Prefill (`seq_ppo.py`)**: Packs `seq_chunk_len`-step sub-trajectories into fixed-shape `[PublicEvents, DecisionQueries]` sequences (`S = 256` for `C = 64`) governed by a structured 2D causal public/private mask that handles mid-round prefixes, `PASS` transitions, and intra-chunk round resets with zero cross-query information leakage.
+  3. **Stateless Single-Observation Inference**: Reconstructs the canonical objective-wind event sequence from a single Mahjax observation dictionary for standalone evaluation (`moji-eval`) and interactive play (`moji-ui`).
+- **`SeqTransformer v2` (`colab_g4_transformer_v2`)**: Scales `CompactTileStem` to `5 blocks × 192 channels` with a normalized 544-dim per-tile skip pathway (`tile_skip=True`), introduces a **34-Tile 2D-RoPE Cross-Attention Readout** over top-layer public event KVs with a fused `(E + 1)` learnable **Attention Sink** (`tile_cross_attn=True`, guaranteeing exact zero context at `round_step == 0`), and pairs single-pass `num_micro=1` updates (`minibatch_size=4096`, `microbatch_size=4096`) with linear entropy annealing (`ent_schedule="linear"`) and linear recency-weighted opponent sampling (`pool_sampling="linear"`).
+- **GPU Kernel Engineering**: Replaces multi-table discrete lookup embeddings with a single fused one-hot GEMM (`OneHotEmbed`) to eliminate backward `atomicAdd` scatter-add contention, utilizes native cuDNN 1D `TileConv`, fuses QKV and SwiGLU projections, and aligns attention reductions for XLA Triton Softmax fusion.
+
+### 3. Chunkwise Gated DeltaNet + `TileConv` Hybrid (`arch=hybrid_deltanet`)
+- Replaces quadratic attention over action histories with a fast-weight associative memory updated via the gated delta rule:
+
+$$S_{t+1} = \alpha_t S_t \left(I - \beta_t \hat{k}_t \hat{k}_t^\top\right) + \beta_t v_t \hat{k}_t^\top$$
+
+- Pairs 16-token WY-representation chunkwise parallel scans during PPO SGD (`gated_deltanet_chunked`) with $O(1)$ recurrent state updates (`gated_deltanet_recurrent_step`), followed by 34 learned per-tile associative queries fused with compact `(34, 313)` non-river features into a `TileConv` residual trunk.
+
+---
+
+## Reinforcement Learning Methodology
+
+1. **Asymmetric Privileged Value Estimation (`critic_mode=fused_oracle`)**
+   - **Actor**: Operates strictly on legal public observations and the acting seat's private hand (`(34, 889)` for ResNet; `(34, 313)` plus `action_history` for sequence architectures).
+   - **Oracle Critic Branch**: Encodes 19 privileged hidden-state channels during training (opponents' concealed tile counts, unseen red fives, and live wall counts) with per-sample `oracle_dropout=0.25` so the shared public trunk learns to infer hidden information rather than relying exclusively on privileged inputs.
+   - **Zero-Leakage Guarantees**: Public extractors (`extract_public_features`, `extract_compact_public_features`) access an explicit allowlist of 26 public observation fields; unit tests verify exact invariance of policy logits under adversarial perturbations of concealed hands and sibling decision queries. `critic_mode=shared` and legacy dual-trunk `critic_mode=oracle` (`arch=resnet`) are also supported.
+
+2. **Cold-Start Action Priors & Two-Stage Curriculum**
+   - Initializes policy output biases (`PASS = +1.5`, `TSUMO/RON = +2.0`, `RIICHI = +0.5`) to prevent early random open-call deadlocks (*open hands lacking valid yaku*).
+   - Supports cross-stage actor transfer (`resume_from=.../actor_latest.msgpack`) from single-round net-point warmup (`round_mode=single`) to full *hanchan* placement optimization (`round_mode=half`), under either point-plus-*uma* returns (`objective=score_plus_uma`, default Tenhou `[350, 50, -150, -250]`) or pure rank payoffs (`objective=placement_only`, e.g., Tenhou 7-dan `[0.90, 0.45, 0.0, -1.35]`).
+
+3. **Zero-Recompilation Historical Opponent Pool**
+   - Maintains a host-RAM ring buffer of historical actor snapshots (`pool_size=16`, `pool_snapshot_interval=50`).
+   - Assigns `pool_fraction` of parallel environments to balanced `2 Learner vs. 2 Historical Opponent` seat permutations, supporting both `"uniform"` and `"linear"` recency-weighted opponent sampling while passing `use_opp` as a device boolean scalar to avoid `jax.pmap` recompilation when the pool activates.
+
+4. **Distributional HL-Gauss Critic & Variance-Reduced Duplicate Evaluation**
+   - Parameterizes value estimation via a 193-bin Histogram Loss with Gaussian target smoothing (HL-Gauss) over `[-3.0, 3.0]` scaled returns, capturing heavy-tailed Riichi Mahjong score distributions more reliably than mean-squared regression.
+   - **Duplicate Mahjong (`moji-eval`)**: Clones each wall seed across 4 tables in which the focal policy occupies East, South, West, and North respectively (with deterministic per-`(round, honba)` sub-wall derivation), substantially reducing deal variance and reporting average placement, net points, Tenhou 7-dan rank efficiency, and 95% confidence intervals.
+
+---
+
+## Installation
+
+### Local Development (macOS / CPU Testing, Evaluation & Interactive UI)
 
 ```bash
 uv sync --extra dev
 ```
 
-### 远程 Linux NVIDIA GPU 服务器（CUDA 12 全速 `bfloat16` 训练）
+### Linux NVIDIA GPU Server (CUDA 12 `bfloat16` Training)
 
 ```bash
 uv sync --extra cuda12
 ```
 
-*(项目默认依赖不含 `jax-cuda12-plugin`，因此在 Mac 上不会出现轮子解析错误；在 GPU 机器上加上 `--extra cuda12` 即可启用 CUDA。)*
+*(Base dependencies intentionally omit `jax-cuda12-plugin` so local macOS/CPU environments resolve cleanly; add `--extra cuda12` on Linux GPU hosts.)*
 
 ---
 
-## 快速上手
+## Usage
 
-### 1. 本地冒烟测试（几秒钟跑通三种架构的训练 → 保存 → 评估闭环）
+### 1. Local Verification & Smoke Runs
 
 ```bash
 uv run pytest -v
-# Baseline ResNet
+
+# Spatial ResNet baseline
 uv run moji-train preset=smoke num_updates=4
-# 路线 1：KV-Cached Causal Transformer
+
+# Route 1: KV-Cached Causal Sequence Transformer
 uv run moji-train preset=smoke_transformer num_updates=4 checkpoint_dir=checkpoints/smoke_tr
-# 路线 2：Gated DeltaNet + TileConv Hybrid
+
+# Route 2: Chunkwise Gated DeltaNet + TileConv Hybrid
 uv run moji-train preset=smoke_deltanet num_updates=4 checkpoint_dir=checkpoints/smoke_dn
 
+# Quick Duplicate Mahjong evaluation
 uv run moji-eval --checkpoint checkpoints/actor_latest.msgpack --opponent rule_based --round-mode single --seeds 4
 ```
 
-### 2. Google Colab GPU 训练（已针对 G4 RTX PRO 6000 Blackwell 96GB 优化 + 完训防回收保活）
+### 2. Dedicated Single-GPU & Multi-GPU Training
 
-提供 `moji-colab` 一键脚本，自动识别 **G4 (RTX PRO 6000 Blackwell 96GB) / A100 / L4 / T4** 并选择对应 preset，依次执行 Stage 1（单局预热）→ Stage 2（半庄顺位）→ 复式麻将终局评估 → 导出 `replay.html`，**并在训练完成或意外报错后自动进入 GPU/内核保活心跳循环**，防止 Colab 闲置回收机器：
+```bash
+# Stage 1: Single-round net-score warmup (tile efficiency, yaku completion, basic defense)
+uv run moji-train preset=stage1_single checkpoint_dir=checkpoints/stage1
 
-| Preset | 架构 (`arch`) | 并行对局 (`num_envs`) | 单轮步数 | 主干规模 | 精度 |
+# Stage 2: Transfer Actor weights into full hanchan placement optimization
+uv run moji-train preset=single_gpu resume_from=checkpoints/stage1/actor_latest.msgpack checkpoint_dir=checkpoints/stage2
+
+# Multi-GPU data-parallel training (jax.pmap across all local devices)
+uv run moji-train preset=multi_gpu checkpoint_dir=checkpoints/multi_run
+
+# Optional: Pure placement-utility objective (e.g., Tenhou 7-dan fourth-place avoidance)
+uv run moji-train preset=single_gpu objective=placement_only placement_rewards=[0.90,0.45,0.0,-1.35] checkpoint_dir=checkpoints/dan7
+```
+
+Common OmegaConf CLI overrides include `env=red_4p|no_red_4p`, `arch=resnet|seq_transformer|hybrid_deltanet`, `critic_mode=fused_oracle|shared`, `pool_fraction=0.25`, `pool_sampling=uniform|linear`, `num_envs=...`, `num_steps=...`, `minibatch_size=...`, `microbatch_size=...`, `ppo_epochs=...`, `lr=...`, `ent_coef=...`, `ent_schedule=step|linear`, `eval_interval=...`, and `save_interval=...`.
+
+### 3. Cloud / Google Colab Training & Zero-Loss Preemption Recovery
+
+`moji-colab` detects the available accelerator (**NVIDIA RTX PRO 6000 Blackwell G4 96 GB**, **A100**, **L4**, or **T4**), orchestrates single- or two-stage training, runs final Duplicate Mahjong evaluation, exports an HTML replay, and optionally maintains a lightweight post-run heartbeat.
+
+| Preset | Architecture (`arch`) | Parallel Envs (`num_envs`) | Steps / Update | Backbone Specification | Precision |
 | :--- | :--- | :---: | :---: | :--- | :---: |
-| `colab_g4` | **`resnet` (Baseline)** | **8,192** | **2.10M** | **320ch × 10 `TileConv` + 128×2 Oracle** | `bfloat16` |
-| `colab_g4_transformer` | **`seq_transformer` (路线 1 v1)** | **8,192** | **2.10M** | **d=256, 6L, 8Q/2KV GQA + 128×3 Stem, C=64** | `bfloat16` |
-| `colab_g4_transformer_v2` | **`seq_transformer` (路线 1 v2)** | **8,192** | **2.10M** | **d=256, 6L + 192×5 Stem + Tile-Skip + 34-Tile Cross-Readout (Sink)** | `bfloat16` |
-| `colab_g4_deltanet` | **`hybrid_deltanet` (路线 2)** | **8,192** | **2.10M** | **2L×256d (8H) DeltaNet + 288ch×8 `TileConv`** | `bfloat16` |
-| `colab_a100` | `resnet` | 4,096 | 1.05M | 256ch × 9 blocks | `bfloat16` |
-| `colab_l4` | `resnet` | 2,048 | 524K | 256ch × 9 blocks | `bfloat16` |
-| `colab_t4` | `resnet` | 1,024 | 131K | 192ch × 6 blocks | `float32` |
+| `colab_g4` | `resnet` | 8,192 | 2.10M | `320ch × 10` `TileConv` + `128ch × 2` Oracle | `bfloat16` |
+| `colab_g4_transformer` | `seq_transformer` (`v1`) | 8,192 | 2.10M | `d=256, 6L, 8Q/2KV GQA` + `128ch × 3` Stem (`C=64`) | `bfloat16` |
+| `colab_g4_transformer_v2` | `seq_transformer` (`v2`) | 8,192 | 2.10M | `d=256, 6L` + `192ch × 5` Stem + Tile-Skip + 34-Tile Cross-Readout (Fused Sink) | `bfloat16` |
+| `colab_g4_deltanet` | `hybrid_deltanet` | 8,192 | 2.10M | `2L × 256d (8H)` Gated DeltaNet + `288ch × 8` `TileConv` | `bfloat16` |
+| `colab_a100` | `resnet` | 4,096 | 1.05M | `256ch × 9` `TileConv` | `bfloat16` |
+| `colab_l4` | `resnet` | 2,048 | 524K | `256ch × 9` `TileConv` | `bfloat16` |
+| `colab_t4` | `resnet` | 1,024 | 131K | `192ch × 6` `TileConv` | `float32` |
 
-在 Colab G4 上推荐直接使用引导脚本（自动保留 Colab 预装的 Blackwell `sm_120` 兼容 JAX 构建，并开启 XLA 缓存、显存 90% 预分配及 OOM 自动退避）：
+On Colab G4 (Blackwell `sm_120`), launch with the bootstrap script (which preserves the runtime's `sm_120`-compatible JAX build and configures persistent XLA compilation caching):
 
 ```bash
 bash scripts/colab_g4_bootstrap.sh
 ```
 
-或手动运行：
+Or invoke `moji-colab` directly:
 
 ```bash
-# 启用 CUDA 12（若预装 JAX 已识别 GPU 可跳过）
 pip install -e ".[cuda12]"
 
-# 一键启动两阶段训练 + Google Drive 持久化 + 完训自动保活
 moji-colab \
-  --preset auto \
-  --save-dir /content/drive/MyDrive/moji/runs/exp1 \
-  --stage1-updates 400 \
-  --stage2-updates 3000 \
+  --preset colab_g4_transformer_v2 \
+  --save-dir /content/drive/MyDrive/moji/runs/exp_v2 \
+  --stage1-updates 0 \
+  --stage2-updates 4000 \
   --final-eval-seeds 500 \
   --keep-alive
 ```
 
-- 保活期间每隔 `--keep-alive-interval`（默认 `45s`）执行一次极轻量的 JAX GPU 矩阵脉冲，原子更新 `save_dir/heartbeat.json` 并向 Jupyter 输出心跳日志。
-- **随时零丢步暂停、断线防丢档与自动续训（`--auto-resume` 默认开启）**：
-  - 每隔 `rolling_save_interval`（默认 `10` 步）以及收到 `SIGTERM` / `SIGINT` / 检测到 `PAUSE_TRAINING` 标志文件时，按严格事务顺序原子落盘完整续训包：`opt_latest` → `env_latest`（8,192 桌实时牌局状态）→ `actor_latest` → `ckpt_latest`（最后写入作为原子提交点），配合每步主机同步，确保任何时刻暂停均在 1 个 update 内完成且 **0 步丢失**。
-  - 续训时 `moji-colab --auto-resume` 自动检测 `save_dir/stage2` 最新完整 Checkpoint，跳过已完成阶段并精确对齐 `train_state.step`、`opt_state`、`env_state`、确定性 RNG、学习率/熵切换节点（`switch_at`）以及历史对手池（`opponent_pool`）。
-  - 推荐在 Colab VM 内运行 `scripts/colab_in_vm_drive_sync.py` 将本地 NVMe 断点直连增量镜像至 `/content/drive/MyDrive/moji/runs/<run_name>/`（本地电脑零磁盘占用）；本地可运行 `scripts/colab_keepalive_daemon.py` 提供双层保活（`45s` TFE/Proxy HTTP 心跳 + `1500s` 轮转 WebSocket；当需临时占用机器时可设置 `MOJI_PASSIVE_KEEPALIVE=1` 切入无干扰被动保活，绝不中断内核、零 GPU 显存占用）。
-- 若想安全退出保活循环，只需执行 `touch /content/drive/MyDrive/moji/runs/exp1/STOP_KEEP_ALIVE` 或手动中断 Cell。
+- **Transactional Rolling Checkpoints & Exact Resume (`--auto-resume`)**:
+  - Every `rolling_save_interval` updates (default `10`), and immediately upon `SIGTERM`, `SIGINT`, or detection of a `PAUSE_TRAINING` sentinel file, `moji-train` atomically commits a complete resume bundle in strict order: `opt_latest` $\rightarrow$ `env_latest` (live states of all 8,192 tables) $\rightarrow$ `actor_latest` $\rightarrow$ `ckpt_latest` (atomic commit marker). Per-update host synchronization bounds graceful pause latency to at most one update with zero lost steps.
+  - On resume, `moji` restores full parameters, AdamW moments (`ScaleByAdamState`), schedule counters (`ScaleByScheduleState`, aligned even across `minibatch_size` adjustments), live environment states, deterministic PRNG streams, and historical opponent-pool snapshots (including rolling `actor_latest`).
+  - Auxiliary operational scripts in `scripts/` support incremental NVMe-to-Google-Drive mirroring (`colab_in_vm_drive_sync.py`) and dual-channel HTTP/WebSocket runtime lease keep-alive (`colab_keepalive_daemon.py`, including non-intrusive `MOJI_PASSIVE_KEEPALIVE=1` mode). Create `STOP_KEEP_ALIVE` in `--save-dir` to terminate post-run keep-alive cleanly.
 
-### 3. 普通远程 GPU 服务器训练
-
-**单卡推荐：两阶段课程学习**
-```bash
-# 阶段 1：单局净点数打底，快速学会牌效、和牌与防守
-uv run moji-train preset=stage1_single checkpoint_dir=checkpoints/stage1
-
-# 阶段 2：迁移 Actor 权重进入半庄顺位训练
-uv run moji-train preset=single_gpu resume_from=checkpoints/stage1/actor_latest.msgpack checkpoint_dir=checkpoints/stage2
-```
-
-**多卡（如 8×A100）训练**
-```bash
-uv run moji-train preset=multi_gpu checkpoint_dir=checkpoints/multi_run
-```
-
-**训练天凤七段纯避四风格（示例）**
-```bash
-uv run moji-train preset=single_gpu objective=placement_only placement_rewards=[0.90,0.45,0.0,-1.35] checkpoint_dir=checkpoints/dan7
-```
-
-**常用可覆盖参数**：`env=red_4p|no_red_4p`、`critic_mode=oracle|shared`、`pool_fraction=0.25`、`channels=256`、`blocks=9`、`num_envs=...`、`num_steps=...`、`minibatch_size=...`、`ppo_epochs=...`、`lr=...`、`ent_coef=...`、`eval_interval=200`、`save_interval=500`。
-
-### 3. 复式麻将评估与 HTML 复盘导出
+### 4. Duplicate Evaluation & Interactive Browser Play
 
 ```bash
-# 250 组复式牌山 = 1,000 个半庄
+# 250 duplicate wall seeds = 1,000 hanchan games against Mahjax's rule-based baseline
 uv run moji-eval \
   --checkpoint checkpoints/stage2/actor_latest.msgpack \
   --opponent rule_based \
@@ -149,58 +163,61 @@ uv run moji-eval \
   --seeds 250 \
   --export-html replay.html
 
-# 也可以与 Mahjax 官方开源基线对战（需联网首次下载权重）
+# Evaluate against the pretrained Mahjax baseline (downloads weights on first run)
 uv run moji-eval \
   --checkpoint checkpoints/stage2/actor_latest.msgpack \
   --opponent mahjax_baseline \
   --seeds 250
+
+# Play interactively against a trained checkpoint at http://127.0.0.1:8000
+uv run moji-ui --checkpoint checkpoints/stage2/actor_latest.msgpack --port 8000
 ```
-
-### 4. 浏览器人机对战
-
-```bash
-uv run moji-ui --checkpoint checkpoints/actor_latest.msgpack --port 8000
-```
-
-打开 `http://127.0.0.1:8000` 即可直接与你训练的 AI 对弈。
 
 ---
 
-## 目录结构
+## Repository Structure
 
 ```text
 src/moji/
-├── config.py       # Pydantic 配置、三架构对比 preset 与设备批大小校验
-├── features.py     # 公开 (34, 889)、紧凑非牌河 (34, 313)、局头 (6,) 与 Oracle (34, 19) 特征工程
-├── network.py      # 1D 牌型 ResNet + FusedOracleActorCritic + 统一 ModelBundle 工厂
-├── deltanet.py     # 路线 2：16-token WY 分块并行 Gated DeltaNet + 34 牌型 KV 读出混合主干
-├── transformer.py  # 路线 1：GQA + QK-RMSNorm + 2D 循环自风 RoPE + SwiGLU 与 KV Cache / 2D 掩码 Prefill
-├── ppo.py          # 步级 PPO（支持 resnet 与 hybrid_deltanet）、终局奖励提取、对手池、GAE、HL-Gauss
-├── seq_ppo.py      # 路线 1 序列级 PPO：增量 KV-Cached Rollout + 2D 公私掩码分块 Prefill SGD
-├── checkpoint.py   # 三架构完整 checkpoint / 纯 actor 权重保存加载与跨阶段迁移
-├── train.py        # moji-train CLI 训练主循环（按 arch 自动调度 ppo / seq_ppo）
-├── colab_runner.py # moji-colab CLI 两阶段 Colab 训练与防回收保活守护
-├── evaluate.py     # moji-eval CLI 复式麻将评估与 HTML 复盘导出
-└── ui.py           # moji-ui CLI 浏览器人机对战启动器
+├── config.py        # Pydantic configuration schema, hardware presets, and batching validators
+├── features.py      # Full (34, 889), compact (34, 313), round-header (6,), and Oracle (34, 19) extractors
+├── network.py       # 1D TileConv ResNet, FusedOracleActorCritic, and unified ModelBundle factory
+├── transformer.py   # Route 1: GQA + QK-RMSNorm + 2D Wind-Cyclic RoPE + SwiGLU & 34-Tile Cross-Readout
+├── deltanet.py      # Route 2: 16-token WY chunkwise Gated DeltaNet + 34-tile associative readout hybrid
+├── ppo.py           # Step-level PPO (resnet & hybrid_deltanet), GAE, HL-Gauss, and opponent-pool masking
+├── seq_ppo.py       # Sequence-level PPO: incremental KV-cached rollout + 2D-masked chunk prefill SGD
+├── checkpoint.py    # Atomic checkpoint serialization, rolling preemption bundles, and cross-stage transfer
+├── train.py         # moji-train CLI training loop, schedule alignment, and opponent-pool sampling
+├── colab_runner.py  # moji-colab CLI multi-stage runner, auto-resume orchestrator, and GPU heartbeat
+├── evaluate.py      # moji-eval CLI Duplicate Mahjong evaluator and interactive HTML replay exporter
+└── ui.py            # moji-ui CLI local web server for human-vs-AI play
+scripts/
+├── colab_g4_bootstrap.sh      # One-command Blackwell G4 environment setup and training launcher
+├── colab_in_vm_drive_sync.py  # Incremental NVMe-to-Google-Drive checkpoint synchronization daemon
+└── colab_keepalive_daemon.py  # Local dual-channel HTTP + WebSocket Colab runtime keep-alive daemon
 tests/
 ├── test_features_and_network.py
-├── test_deltanet.py
 ├── test_transformer.py
+├── test_deltanet.py
 ├── test_ppo_and_eval.py
 └── test_colab_runner.py
 ```
 
-## 训练指标参考
+---
 
-- `explained_variance`：Critic 对未来收益的解释方差；健康训练应从 `0` 左右稳步上升（Oracle Critic 通常明显高于 Shared 模式）。
-- `entropy`：策略熵，早期应维持探索，切换至 `ent_coef_final` 后平滑下降而不坍缩为 `0`。
-- `kl`：策略单步更新散度，理想范围一般在 `0.005 ~ 0.03` 之间。
-- `eval@N vs rule_based`：关注 `avg_place`（低于 `2.500` 表示优于规则 AI）、`pts`（点数净胜）和 `1/2/3/4` 顺位分布。
+## Training Diagnostics
+
+- `explained_variance`: Fraction of return variance explained by the value head; expected to rise steadily from `~0` toward `0.85+` under `fused_oracle`.
+- `entropy`: Policy entropy over legal actions; maintained during early exploration and annealed smoothly toward `ent_coef_final` without premature collapse.
+- `kl`: Approximate per-update KL divergence; healthy updates typically remain within `0.005–0.025`.
+- `eval@N vs rule_based`: Reports Duplicate Mahjong `avg_place` (`< 2.500` outperforms `rule_based`; `< 1.700` indicates strong *hanchan* dominance), net point differential (`pts`), placement distribution (`1/2/3/4`), and Tenhou 7-dan rank efficiency (`7dan`).
 
 ---
 
-## 开发规范、CI 与分支管理
+## Development & Contributing
 
-- **代码质量门禁**：本项目配置了 GitHub Actions CI（`.github/workflows/ci.yml`），对所有推送与 Pull Request 自动运行 `ruff check src/ scripts/ tests/` 与全量 `pytest -v`。
-- **分支策略**：`main` 保持稳定可复现与 CI 全绿；新架构、性能优化与基础设施变更使用语义化特性分支（`feat/*`、`perf/*`、`fix/*`、`chore/*`）通过 PR 合入。详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-- **开源协议**：MIT License，详见 [LICENSE](LICENSE)。
+All pull requests are validated via GitHub Actions CI (`.github/workflows/ci.yml`) running `ruff check src/ scripts/ tests/` and the full `pytest` suite (including zero-leakage and 3-way sequence equivalence checks). See [CONTRIBUTING.md](CONTRIBUTING.md) for branch conventions and engineering invariants.
+
+## License
+
+Released under the [MIT License](LICENSE).
