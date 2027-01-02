@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import random
 import signal
 import threading
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Literal, Sequence
 
 import jax
 import jax.numpy as jnp
@@ -47,6 +48,33 @@ def _replicate(tree: Any, num_devices: int) -> Any:
 
 def _unreplicate(tree: Any) -> Any:
     return jax.device_get(jax.tree.map(lambda x: x[0], tree))
+
+
+def _align_opt_schedule_count(opt_state: Any, schedule_step: int) -> Any:
+    """Align `optax.ScaleByScheduleState.count` while preserving `ScaleByAdamState.count`."""
+    return jax.tree.map(
+        lambda node: optax.ScaleByScheduleState(count=jnp.int32(schedule_step))
+        if isinstance(node, optax.ScaleByScheduleState)
+        else node,
+        opt_state,
+        is_leaf=lambda node: isinstance(node, optax.ScaleByScheduleState),
+    )
+
+
+def sample_opponent_index(
+    pool_len: int,
+    rng: random.Random,
+    mode: Literal["uniform", "linear"],
+) -> int:
+    """Sample an index in `[0, pool_len)` from an oldest->newest opponent pool."""
+    if pool_len <= 1:
+        return 0
+    if mode == "uniform":
+        return rng.randrange(pool_len)
+    total_w = pool_len * (pool_len + 1) // 2
+    r = rng.randrange(total_w)
+    idx = (math.isqrt(8 * r + 1) - 1) // 2
+    return min(max(idx, 0), pool_len - 1)
 
 
 def train(cfg: TrainConfig) -> None:
@@ -97,9 +125,14 @@ def train(cfg: TrainConfig) -> None:
     if cfg.resume_from and resume_mode == "full_resume" and start_update > 0:
         resumed_opt_step = start_update * num_minibatches * cfg.ppo_epochs
         restored_opt = load_optimizer_state(cfg.resume_from, train_state.opt_state, start_update)
+        next_opt_state = (
+            _align_opt_schedule_count(restored_opt, resumed_opt_step)
+            if restored_opt is not None
+            else _align_opt_schedule_count(train_state.opt_state, resumed_opt_step)
+        )
         train_state = train_state.replace(
             step=jnp.int32(resumed_opt_step),
-            opt_state=restored_opt if restored_opt is not None else train_state.opt_state,
+            opt_state=next_opt_state,
         )
         print(
             f"Aligned train_state.step={resumed_opt_step} "
@@ -165,7 +198,8 @@ def train(cfg: TrainConfig) -> None:
             step_py_rng = random.Random(cfg.seed * 1_000_003 + update_idx)
 
             if cfg.pool_fraction > 0.0 and len(opponent_pool) > 0:
-                sampled_actor = opponent_pool[step_py_rng.randrange(len(opponent_pool))]
+                sampled_idx = sample_opponent_index(len(opponent_pool), step_py_rng, cfg.pool_sampling)
+                sampled_actor = opponent_pool[sampled_idx]
                 opp_actor_replicated = _replicate(sampled_actor, num_devices)
                 use_opp = jnp.ones((num_devices,), dtype=jnp.bool_)
             else:

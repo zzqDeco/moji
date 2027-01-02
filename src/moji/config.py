@@ -42,6 +42,8 @@ class TrainConfig(BaseModel, extra="forbid"):
     stem_blocks: int = 3
     seq_chunk_len: int = 64
     seq_remat: bool = False
+    tile_skip: bool = False
+    tile_cross_attn: bool = False
     num_bins: int = 193
     value_min: float = -3.0
     value_max: float = 3.0
@@ -54,6 +56,7 @@ class TrainConfig(BaseModel, extra="forbid"):
     pool_fraction: float = 0.25
     pool_size: int = 16
     pool_snapshot_interval: int = 50
+    pool_sampling: Literal["uniform", "linear"] = "uniform"
 
     # PPO & Optimization
     num_envs: int = 2048
@@ -68,6 +71,7 @@ class TrainConfig(BaseModel, extra="forbid"):
     max_grad_norm: float = 1.0
     ent_coef: float = 0.05
     ent_coef_final: float = 0.01
+    ent_schedule: Literal["step", "linear"] = "step"
     clip_eps: float = 0.2
     gae_lambda: float = 0.5
     value_lambda: float = 0.8
@@ -249,6 +253,40 @@ PRESETS: dict[str, dict[str, Any]] = {
         "dtype": "bfloat16",
         "lr": 2e-4,
         "lr_final": 2e-5,
+        "num_updates": 4000,
+        "switch_at": 3200,
+        "save_interval": 100,
+        "rolling_save_interval": 10,
+        "eval_interval": 100,
+        "eval_seeds": 256,
+    },
+    "colab_g4_transformer_v2": {
+        "arch": "seq_transformer",
+        "critic_mode": "fused_oracle",
+        "oracle_dropout": 0.25,
+        "round_mode": "half",
+        "num_envs": 8192,
+        "num_steps": 256,
+        "seq_chunk_len": 64,
+        "seq_remat": False,
+        "tile_skip": True,
+        "tile_cross_attn": True,
+        "ent_schedule": "linear",
+        "pool_sampling": "linear",
+        "minibatch_size": 4096,
+        "microbatch_size": 4096,
+        "ppo_epochs": 1,
+        "d_model": 256,
+        "num_layers": 6,
+        "num_heads": 8,
+        "num_kv_heads": 2,
+        "stem_channels": 192,
+        "stem_blocks": 5,
+        "dtype": "bfloat16",
+        "lr": 3e-4,
+        "lr_final": 3e-5,
+        "ent_coef": 0.04,
+        "ent_coef_final": 0.005,
         "num_updates": 4000,
         "switch_at": 3200,
         "save_interval": 100,

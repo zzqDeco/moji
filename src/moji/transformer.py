@@ -309,7 +309,7 @@ class PublicEventEmbedder(nn.Module):
 
 
 class CompactTileStem(nn.Module):
-    """Lightweight width-3 TileConv stem projecting `(B, 34, 313)` into one `d_model` query token."""
+    """Width-3 TileConv stem projecting `(B, 34, 313)` into `q_tok` and optional per-tile features."""
 
     stem_channels: int = 128
     stem_blocks: int = 3
@@ -317,18 +317,110 @@ class CompactTileStem(nn.Module):
     dtype: DTypeLike = jnp.bfloat16
 
     @nn.compact
-    def __call__(self, tiles: jax.Array) -> jax.Array:
+    def __call__(
+        self,
+        tiles: jax.Array,
+        return_tile_feats: bool = False,
+    ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
         x = tiles.astype(self.dtype)
         x = TileConv(self.stem_channels, self.dtype)(x)
         emb = self.param("tile_embedding", orthogonal(2**0.5), (34, self.stem_channels))
         x = x + emb.astype(self.dtype)
         for _ in range(self.stem_blocks):
             x = ResBlock(self.stem_channels, self.dtype)(x)
-        x = nn.relu(nn.LayerNorm(dtype=self.dtype)(x))
-        x = nn.relu(TileConv(16, self.dtype)(x))
-        flat = x.reshape(x.shape[0], -1)
+        h_stem = nn.relu(nn.LayerNorm(dtype=self.dtype)(x))
+        tile_out = nn.relu(TileConv(16, self.dtype)(h_stem))
+        flat = tile_out.reshape(tile_out.shape[0], -1)
         out = nn.Dense(self.d_model, kernel_init=orthogonal(1.0), dtype=self.dtype, name="query_proj")(flat)
-        return RMSNorm(dtype=self.dtype, name="query_norm")(out)
+        q_tok = RMSNorm(dtype=self.dtype, name="query_norm")(out)
+        if return_tile_feats:
+            return q_tok, flat, h_stem
+        return q_tok
+
+
+class TileHistoryCrossReadout(nn.Module):
+    """Per-tile 2D-RoPE cross-attention readout over top-layer public event KVs with Attention Sink."""
+
+    num_kv_heads: int
+    head_dim: int
+    out_per_tile: int = 16
+    dtype: DTypeLike = jnp.bfloat16
+
+    def setup(self) -> None:
+        self.q_proj = nn.Dense(
+            self.num_kv_heads * self.head_dim,
+            use_bias=False,
+            kernel_init=orthogonal(1.0),
+            dtype=self.dtype,
+        )
+        self.q_norm = RMSNorm(dtype=self.dtype)
+        self.k_sink = self.param(
+            "k_sink",
+            nn.initializers.normal(0.02),
+            (self.num_kv_heads, self.head_dim),
+        )
+        self.out_proj = nn.Dense(
+            self.out_per_tile,
+            use_bias=False,
+            kernel_init=orthogonal(1.0),
+            dtype=self.dtype,
+        )
+        self.out_norm = nn.LayerNorm(dtype=self.dtype)
+
+    def project_tile_queries(self, h_stem: jax.Array) -> jax.Array:
+        """Project `(..., 34, stem_channels)` into QK-RMSNormed `(..., 34, num_kv_heads, head_dim)`."""
+        *lead, num_tiles, _ = h_stem.shape
+        q_raw = self.q_proj(h_stem.astype(self.dtype)).reshape(*lead, num_tiles, self.num_kv_heads, self.head_dim)
+        return self.q_norm(q_raw)
+
+    def attend_projected(
+        self,
+        q_tiles_normed: jax.Array,
+        tau_q: jax.Array,
+        wind_q: jax.Array,
+        k_ev: jax.Array,
+        v_ev: jax.Array,
+        q_to_ev_mask: jax.Array,
+    ) -> jax.Array:
+        """Attend `(B, C, 34, G, D)` tile queries against `(B, G, E, D)` public event KVs.
+
+        Uses a learnable always-valid Attention Sink (`k_sink`, `v_sink = 0`) so tiles with no
+        matching river events — including `round_step == 0` — attend cleanly to zero with exact
+        3-way equivalence across rollout, packed prefill, and stateless eval.
+        """
+        bsz, c_len, num_tiles, _, _ = q_tiles_normed.shape
+        q_len = c_len * num_tiles
+
+        cos_t, sin_t, cos_w, sin_w = precompute_2d_rope(tau_q, wind_q, self.head_dim)
+        rope_5d = (cos_t[:, :, None], sin_t[:, :, None], cos_w[:, :, None], sin_w[:, :, None])
+        q_rot = apply_precomputed_2d_rope(q_tiles_normed, rope_5d)
+        q_hf = jnp.swapaxes(q_rot.reshape(bsz, q_len, self.num_kv_heads, self.head_dim), 1, 2)  # (B, G, C * 34, D)
+
+        scale = jnp.float32(self.head_dim**-0.5)
+        ev_len = k_ev.shape[2]
+        ev_plus_1 = ev_len + 1
+        k_sink_b = jnp.broadcast_to(
+            self.k_sink.astype(k_ev.dtype)[None, :, None, :],
+            (bsz, self.num_kv_heads, 1, self.head_dim),
+        )
+        v_sink_b = jnp.zeros((bsz, self.num_kv_heads, 1, self.head_dim), dtype=v_ev.dtype)
+        k_all = jnp.concatenate([k_ev, k_sink_b], axis=2)
+        v_all = jnp.concatenate([v_ev, v_sink_b], axis=2)
+        mask_all = jnp.concatenate([q_to_ev_mask, jnp.ones((bsz, c_len, 1), dtype=jnp.bool_)], axis=-1)
+
+        scores = (
+            jnp.einsum("bgqd,bgkd->bgqk", q_hf, k_all, preferred_element_type=jnp.float32) * scale
+        ).reshape(bsz, self.num_kv_heads, c_len, num_tiles, ev_plus_1)
+        scores = jnp.where(mask_all[:, None, :, None, :], scores, jnp.float32(-1e9))
+        weights = jax.nn.softmax(scores, axis=-1).astype(self.dtype).reshape(
+            bsz, self.num_kv_heads, q_len, ev_plus_1
+        )
+        ctx_hf = jnp.einsum("bgqk,bgkd->bgqd", weights, v_all, preferred_element_type=jnp.float32).astype(
+            self.dtype
+        )
+        ctx_tiles = jnp.swapaxes(ctx_hf, 1, 2).reshape(bsz, c_len, num_tiles, self.num_kv_heads * self.head_dim)
+        out = self.out_proj(ctx_tiles).reshape(bsz, c_len, num_tiles * self.out_per_tile)
+        return self.out_norm(out).astype(jnp.float32)
 
 
 class GQAAttention2DRoPE(nn.Module):
@@ -391,6 +483,15 @@ class GQAAttention2DRoPE(nn.Module):
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         q, k, v = self._project_qkv(x, rope)
         return self._attend(q, k, v, attn_mask), jnp.swapaxes(k, 1, 2), jnp.swapaxes(v, 1, 2)
+
+    def forward_masked_only(
+        self,
+        x: jax.Array,
+        rope: RopeCache,
+        attn_mask: jax.Array,
+    ) -> jax.Array:
+        q, k, v = self._project_qkv(x, rope)
+        return self._attend(q, k, v, attn_mask)
 
     def fused_event_and_query_step(
         self,
@@ -482,6 +583,15 @@ class CausalTransformerBlock(nn.Module):
         x = x + self.ffn(self.ffn_norm(x))
         return x, k, v
 
+    def forward_masked_only(
+        self,
+        x: jax.Array,
+        rope: RopeCache,
+        attn_mask: jax.Array,
+    ) -> jax.Array:
+        x = x + self.attn.forward_masked_only(self.attn_norm(x), rope, attn_mask)
+        return x + self.ffn(self.ffn_norm(x))
+
     def fused_event_and_query_step(
         self,
         x_pair: jax.Array,
@@ -511,6 +621,8 @@ class SeqTransformerTrunk(nn.Module):
     stem_channels: int = 128
     stem_blocks: int = 3
     remat: bool = False
+    tile_skip: bool = False
+    tile_cross_attn: bool = False
     dtype: DTypeLike = jnp.bfloat16
 
     def setup(self) -> None:
@@ -532,6 +644,14 @@ class SeqTransformerTrunk(nn.Module):
             for _ in range(self.num_layers)
         ]
         self.final_norm = RMSNorm(dtype=self.dtype)
+        if self.tile_skip:
+            self.tile_skip_norm = nn.LayerNorm(dtype=self.dtype)
+        if self.tile_cross_attn:
+            self.tile_cross_readout = TileHistoryCrossReadout(
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.d_model // self.num_heads,
+                dtype=self.dtype,
+            )
 
     def forward_sequence(
         self,
@@ -565,16 +685,50 @@ class SeqTransformerTrunk(nn.Module):
         rope = precompute_2d_rope(tau, wind, self.d_model // self.num_heads)
         for blk in self.blocks:
             if remat:
-                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked(xi, ri, mi)[0])(
+                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked_only(xi, ri, mi))(
                     blk, x, rope, attn_mask
                 )
             else:
-                x, _, _ = blk.forward_masked(x, rope, attn_mask)
+                x = blk.forward_masked_only(x, rope, attn_mask)
         return x
 
-    def encode_query_token(self, tiles: jax.Array) -> jax.Array:
-        """Run the 34-tile `CompactTileStem` to produce `(B, d_model)` decision query tokens."""
-        return self.tile_stem(tiles)
+    def forward_sequence_with_top_kv(
+        self,
+        tokens: jax.Array,
+        tau: jax.Array,
+        wind: jax.Array,
+        attn_mask: jax.Array,
+        remat: bool = False,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        """Run all layers and return `(h_out, k_top, v_top)` from the final Transformer block."""
+        x = tokens.astype(self.dtype)
+        rope = precompute_2d_rope(tau, wind, self.d_model // self.num_heads)
+        for blk in self.blocks[:-1]:
+            if remat:
+                x = nn.remat(lambda m, xi, ri, mi: m.forward_masked_only(xi, ri, mi))(
+                    blk, x, rope, attn_mask
+                )
+            else:
+                x = blk.forward_masked_only(x, rope, attn_mask)
+        x, k_top, v_top = self.blocks[-1].forward_masked(x, rope, attn_mask)
+        return x, k_top, v_top
+
+    def encode_query_token(self, tiles: jax.Array) -> Any:
+        """Run `CompactTileStem` to produce `q_tok` (v1) or `(q_tok, skip_feat, q_tiles)` (v2)."""
+        if not self.tile_skip and not self.tile_cross_attn:
+            return self.tile_stem(tiles)
+        q_tok, tile_flat, h_stem = self.tile_stem(tiles, return_tile_feats=True)
+        skip_feat = (
+            self.tile_skip_norm(tile_flat).astype(jnp.float32)
+            if self.tile_skip
+            else jnp.zeros((tiles.shape[0], 0), dtype=jnp.float32)
+        )
+        q_tiles = (
+            self.tile_cross_readout.project_tile_queries(h_stem)
+            if self.tile_cross_attn
+            else jnp.zeros((tiles.shape[0], 0), dtype=self.dtype)
+        )
+        return (q_tok, skip_feat, q_tiles)
 
     def prefill_public_cache(
         self,
@@ -613,10 +767,17 @@ class SeqTransformerTrunk(nn.Module):
         new_ev_wind: jax.Array,
         new_ev_tsumo: jax.Array,
         round_hdr: jax.Array,
-        q_tok: jax.Array,
+        q_encoded: Any,
         seat_wind: jax.Array,
     ) -> tuple[jax.Array, KVCache, jax.Array]:
-        """Single-pass fused O(1) public event append + O(1) private query using pre-encoded `q_tok`."""
+        """Single-pass fused O(1) public event append + O(1) private query using pre-encoded `q_encoded`."""
+        if isinstance(q_encoded, tuple):
+            q_tok, skip_feat, q_tiles = q_encoded
+        else:
+            q_tok = q_encoded
+            skip_feat = None
+            q_tiles = None
+
         has_new_b = has_new_ev.astype(jnp.bool_)
         ev_tok = self.event_embedder(
             new_ev_act[:, None],
@@ -645,7 +806,25 @@ class SeqTransformerTrunk(nn.Module):
             )
             new_layer_kvs.append((new_k, new_v))
 
-        h_pub = self.final_norm(x_pair[:, 1, :]).astype(jnp.float32)
+        h_seq = self.final_norm(x_pair[:, 1, :]).astype(jnp.float32)
+        parts = [h_seq]
+        if self.tile_skip:
+            assert skip_feat is not None
+            parts.append(skip_feat)
+        if self.tile_cross_attn:
+            assert q_tiles is not None
+            k_top, v_top = new_layer_kvs[-1]
+            valid_ev = (jnp.arange(MAX_CACHE_EVENTS, dtype=jnp.int32)[None, :] < new_cache_len[:, None])[:, None, :]
+            cross_feat = self.tile_cross_readout.attend_projected(
+                q_tiles[:, None],
+                new_cache_len[:, None],
+                seat_wind[:, None].astype(jnp.int32),
+                k_top,
+                v_top,
+                valid_ev,
+            )[:, 0, :]
+            parts.append(cross_feat)
+        h_pub = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
         return h_pub, tuple(new_layer_kvs), new_cache_len
 
     def step_cache_and_query(
@@ -661,9 +840,9 @@ class SeqTransformerTrunk(nn.Module):
         seat_wind: jax.Array,
     ) -> tuple[jax.Array, KVCache, jax.Array]:
         """O(1) append 0/1 public event into `kv_cache`, then O(1) query 1 private decision token."""
-        q_tok = self.encode_query_token(tiles)
+        q_encoded = self.encode_query_token(tiles)
         return self.step_cache_with_query_token(
-            kv_cache, cache_len, has_new_ev, new_ev_act, new_ev_wind, new_ev_tsumo, round_hdr, q_tok, seat_wind
+            kv_cache, cache_len, has_new_ev, new_ev_act, new_ev_wind, new_ev_tsumo, round_hdr, q_encoded, seat_wind
         )
 
     def forward_packed_chunk(
@@ -677,19 +856,56 @@ class SeqTransformerTrunk(nn.Module):
         pad_tail = padded_s - (num_events + chunk_len)
 
         ev_toks = self.event_embedder(packed.ev_act, packed.ev_wind, packed.ev_tsumo, packed.ev_hdr)
-        q_toks = self.tile_stem(tiles_chunk.reshape(bsz * chunk_len, 34, tiles_chunk.shape[-1])).reshape(
-            bsz, chunk_len, self.d_model
-        )
+        tiles_flat = tiles_chunk.reshape(bsz * chunk_len, 34, tiles_chunk.shape[-1])
+        if not self.tile_skip and not self.tile_cross_attn:
+            q_toks = self.tile_stem(tiles_flat).reshape(bsz, chunk_len, self.d_model)
+            tile_flat = None
+            h_stem_flat = None
+        else:
+            q_flat, tile_flat, h_stem_flat = self.tile_stem(tiles_flat, return_tile_feats=True)
+            q_toks = q_flat.reshape(bsz, chunk_len, self.d_model)
+
         if pad_tail > 0:
             pad_toks = jnp.zeros((bsz, pad_tail, self.d_model), dtype=self.dtype)
             tokens = jnp.concatenate([ev_toks, q_toks, pad_toks], axis=1)
         else:
             tokens = jnp.concatenate([ev_toks, q_toks], axis=1)
 
-        h_all = self.forward_sequence_only(
-            tokens, packed.all_tau, packed.all_wind, packed.attn_mask, remat=self.remat
-        )
-        return self.final_norm(h_all[:, num_events : num_events + chunk_len, :]).astype(jnp.float32)
+        if self.tile_cross_attn:
+            h_all, k_top, v_top = self.forward_sequence_with_top_kv(
+                tokens, packed.all_tau, packed.all_wind, packed.attn_mask, remat=self.remat
+            )
+        else:
+            h_all = self.forward_sequence_only(
+                tokens, packed.all_tau, packed.all_wind, packed.attn_mask, remat=self.remat
+            )
+            k_top = None
+            v_top = None
+
+        h_seq = self.final_norm(h_all[:, num_events : num_events + chunk_len, :]).astype(jnp.float32)
+        parts = [h_seq]
+        if self.tile_skip:
+            assert tile_flat is not None
+            skip_c = self.tile_skip_norm(tile_flat.reshape(bsz, chunk_len, -1)).astype(jnp.float32)
+            parts.append(skip_c)
+        if self.tile_cross_attn:
+            assert h_stem_flat is not None and k_top is not None and v_top is not None
+            q_tiles_c = self.tile_cross_readout.project_tile_queries(h_stem_flat).reshape(
+                bsz, chunk_len, 34, self.num_kv_heads, self.d_model // self.num_heads
+            )
+            q_tau = packed.all_tau[:, num_events : num_events + chunk_len]
+            q_wind = packed.all_wind[:, num_events : num_events + chunk_len]
+            q_to_ev = packed.attn_mask[:, 0, num_events : num_events + chunk_len, :num_events]
+            cross_c = self.tile_cross_readout.attend_projected(
+                q_tiles_c,
+                q_tau,
+                q_wind,
+                k_top[:, :, :num_events, :],
+                v_top[:, :, :num_events, :],
+                q_to_ev,
+            )
+            parts.append(cross_c)
+        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
 
     def __call__(self, actor_in: Mapping[str, jax.Array]) -> jax.Array:
         """Stateless single-observation forward (`[128 public events, 1 query]`, S=129)."""
@@ -707,7 +923,13 @@ class SeqTransformerTrunk(nn.Module):
 
         hdr_b = jnp.broadcast_to(round_hdr[:, None, :], (bsz, MAX_CACHE_EVENTS, 6))
         ev_toks = self.event_embedder(ev_act, ev_wind, ev_tsumo, hdr_b)
-        q_tok = self.tile_stem(tiles)[:, None, :]
+        if not self.tile_skip and not self.tile_cross_attn:
+            q_tok = self.tile_stem(tiles)[:, None, :]
+            tile_flat = None
+            h_stem = None
+        else:
+            q_tok_1d, tile_flat, h_stem = self.tile_stem(tiles, return_tile_feats=True)
+            q_tok = q_tok_1d[:, None, :]
         tokens = jnp.concatenate([ev_toks, q_tok], axis=1)  # (B, 129, d_model)
 
         idx = jnp.arange(MAX_CACHE_EVENTS, dtype=jnp.int32)
@@ -725,8 +947,33 @@ class SeqTransformerTrunk(nn.Module):
         mask = mask.at[:, :MAX_CACHE_EVENTS, :MAX_CACHE_EVENTS].set(ev_to_ev)
         mask = mask.at[:, MAX_CACHE_EVENTS, :MAX_CACHE_EVENTS].set(valid)
 
-        h_all = self.forward_sequence_only(tokens, all_tau, all_wind, mask[:, None, :, :], remat=False)
-        return self.final_norm(h_all[:, MAX_CACHE_EVENTS, :]).astype(jnp.float32)
+        if self.tile_cross_attn:
+            h_all, k_top, v_top = self.forward_sequence_with_top_kv(
+                tokens, all_tau, all_wind, mask[:, None, :, :], remat=False
+            )
+        else:
+            h_all = self.forward_sequence_only(tokens, all_tau, all_wind, mask[:, None, :, :], remat=False)
+            k_top = None
+            v_top = None
+
+        h_seq = self.final_norm(h_all[:, MAX_CACHE_EVENTS, :]).astype(jnp.float32)
+        parts = [h_seq]
+        if self.tile_skip:
+            assert tile_flat is not None
+            parts.append(self.tile_skip_norm(tile_flat).astype(jnp.float32))
+        if self.tile_cross_attn:
+            assert h_stem is not None and k_top is not None and v_top is not None
+            q_tiles = self.tile_cross_readout.project_tile_queries(h_stem)[:, None]
+            cross_1 = self.tile_cross_readout.attend_projected(
+                q_tiles,
+                round_step[:, None],
+                seat_wind[:, None],
+                k_top[:, :, :MAX_CACHE_EVENTS, :],
+                v_top[:, :, :MAX_CACHE_EVENTS, :],
+                valid[:, None, :],
+            )[:, 0, :]
+            parts.append(cross_1)
+        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
 
 
 class SeqTransformerPolicyNet(nn.Module):
@@ -740,6 +987,8 @@ class SeqTransformerPolicyNet(nn.Module):
     ffn_mult: float = 2.6667
     stem_channels: int = 128
     stem_blocks: int = 3
+    tile_skip: bool = False
+    tile_cross_attn: bool = False
     dtype: DTypeLike = jnp.float32
     pass_bias: float = 0.0
     win_bias: float = 0.0
@@ -754,6 +1003,8 @@ class SeqTransformerPolicyNet(nn.Module):
             ffn_mult=self.ffn_mult,
             stem_channels=self.stem_channels,
             stem_blocks=self.stem_blocks,
+            tile_skip=self.tile_skip,
+            tile_cross_attn=self.tile_cross_attn,
             dtype=self.dtype,
         )
         self.PolicyDense_0 = nn.Dense(512, kernel_init=orthogonal(2**0.5))
@@ -834,6 +1085,8 @@ class SeqTransformerActorCritic(nn.Module):
     oracle_blocks: int = 2
     oracle_dropout: float = 0.25
     remat: bool = False
+    tile_skip: bool = False
+    tile_cross_attn: bool = False
     dtype: DTypeLike = jnp.bfloat16
     pass_bias: float = 0.0
     win_bias: float = 0.0
@@ -849,6 +1102,8 @@ class SeqTransformerActorCritic(nn.Module):
             stem_channels=self.stem_channels,
             stem_blocks=self.stem_blocks,
             remat=self.remat,
+            tile_skip=self.tile_skip,
+            tile_cross_attn=self.tile_cross_attn,
             dtype=self.dtype,
         )
         self.PolicyDense_0 = nn.Dense(512, kernel_init=orthogonal(2**0.5))
@@ -971,7 +1226,7 @@ class SeqTransformerActorCritic(nn.Module):
         deterministic: bool = True,
     ) -> tuple[jax.Array, jax.Array]:
         bsz, chunk_len = tiles_chunk.shape[:2]
-        h_pub = self.PublicTrunk.forward_packed_chunk(tiles_chunk, packed).reshape(bsz * chunk_len, self.d_model)
+        h_pub = self.PublicTrunk.forward_packed_chunk(tiles_chunk, packed).reshape(bsz * chunk_len, -1)
         oracle_flat = oracle_extra_chunk.reshape(bsz * chunk_len, *oracle_extra_chunk.shape[2:])
         logits, value_logits = self._heads(h_pub, oracle_flat, deterministic=deterministic)
         return logits.reshape(bsz, chunk_len, self.num_actions), value_logits.reshape(bsz, chunk_len, self.num_bins)
